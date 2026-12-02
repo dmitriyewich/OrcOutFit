@@ -87,13 +87,6 @@
     X(RenderCustomObjects, "Показывать кастомные объекты (папка Objects)", "Render custom objects (Objects folder)") \
     X(RenderStandardObjects, "Показывать стандартные объекты (ID игры)", "Render standard objects (game IDs)") \
     X(SkinMode, "Режим скинов", "Skin mode") \
-    X(SkinCustomMode, "Скины: режим", "Skins: mode") \
-    X(SkinCustomModeNative, "Native replacement", "Native replacement") \
-    X(SkinCustomModeOverlay, "Overlay legacy", "Overlay legacy") \
-    X(SkinNativeFallback, "Native fallback", "Native fallback") \
-    X(SkinNativeFallbackVanilla, "Vanilla ped", "Vanilla ped") \
-    X(SkinNativeFallbackOverlay, "Overlay legacy", "Overlay legacy") \
-    X(SkinHideBasePed, "Скин: скрывать базового ped", "Skin: hide base ped") \
     X(UnsupportedSampNickBinding, "Неподдерживаемая сборка SA:MP - привязка по нику неактивна (режим SP).", "Unsupported SA:MP build - nick binding inactive (SP mode).") \
     X(SkinNickBinding, "Скин: привязка по нику (SA:MP)", "Skin: nick binding (SA:MP)") \
     X(SkinAlwaysSelectedForMe, "Скин: всегда использовать выбранный скин для меня", "Skin: always use selected skin for me") \
@@ -158,7 +151,7 @@
     X(SaveSkinSectionToObjectIni, "Сохранить [Skin.*] в INI объекта", "Save [Skin.*] to object .ini") \
     X(RescanObjectsFolder, "Пересканировать папку Objects", "Rescan Objects folder") \
     X(CustomSkinsHint, "Кастомные скины - DFF/TXD в папке Skins.", "Custom skins - DFF/TXD in Skins folder.") \
-    X(StandardSkinsHint, "Стандартные скины используют модели ped из игры: overlay поверх ped или примерка через SetModelIndex.", "Standard skins use game ped models: overlay on ped or preview via SetModelIndex.") \
+    X(StandardSkinsHint, "Стандартная замена сохраняет ID модели ped. Кнопка «Надеть этот скин» меняет ID локального игрока.", "Standard replacement keeps the ped model ID. 'Wear this skin' changes the local player model ID.") \
     X(RandomSkinsHint, "Пулы берутся из OrcOutFit\\Skins\\Random\\<dff>\\*.dff и выбираются для ped с тем же DFF из ped.dat.", "Pools are read from OrcOutFit\\Skins\\Random\\<dff>\\*.dff and selected for peds with the same ped.dat DFF.") \
     X(EnableRandomSkins, "Включить рандомные скины", "Enable random skins") \
     X(SkinRandomIncludeVanilla, "Добавлять стандартный скин в random-пул", "Include vanilla skin in random pools") \
@@ -169,7 +162,7 @@
     X(RandomPickModeRandom, "Случайный", "Random") \
     X(RandomPickModeSequential, "Последовательный", "Sequential") \
     X(RandomPickModeNoRepeat, "Случайный без повтора", "Random no repeat") \
-    X(SelectedSkinSource, "Источник выбранного overlay-скина", "Selected overlay skin source") \
+    X(SelectedSkinSource, "Тип выбранного скина", "Selected skin type") \
     X(SelectedCustomSkin, "Кастомный скин", "Custom skin") \
     X(SelectedStandardSkin, "Стандартный скин", "Standard skin") \
     X(SkinSearch, "Поиск", "Search") \

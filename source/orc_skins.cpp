@@ -1,25 +1,13 @@
-// OrcOutFit — custom / standard / random skin discovery, INI, overlay rendering, UI preview.
+// OrcOutFit — custom / standard / random skin discovery, INI and asset lifetime.
 
 #include "plugin.h"
-#include "common.h"
 #include "CPed.h"
 #include "CPlayerPed.h"
-#include "CVector.h"
-#include "CStreaming.h"
-#include "CModelInfo.h"
-#include "CBaseModelInfo.h"
-#include "eModelInfoType.h"
 #include "CPools.h"
-#include "CVisibilityPlugins.h"
 #include "CTxdStore.h"
-#include "CScene.h"
 #include "RenderWare.h"
-#include "game_sa/rw/rphanim.h"
-#include "game_sa/rw/rpskin.h"
-#include "extensions/ScriptCommands.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -34,13 +22,10 @@
 #include "orc_log.h"
 #include "orc_path.h"
 #include "orc_random_pick.h"
-#include "orc_render.h"
 #include "orc_skin_native.h"
 #include "orc_texture_remap.h"
 #include "orc_types.h"
 #include "samp_bridge.h"
-
-using namespace plugin;
 
 static std::string StandardSkinsIniPath();
 
@@ -53,19 +38,8 @@ static int g_selectedSkinCacheIdx = -1;
 static std::string g_selectedSkinCacheName;
 
 namespace {
-struct OverlaySkeleton {
-    RpHAnimHierarchy* hierarchy = nullptr;
-    RpHAnimHierarchy alternate{};
-    bool useAlternate = false;
-    bool drawing = false;
-};
-
-std::unordered_map<RpClump*, OverlaySkeleton> g_overlaySkeletons;
-OverlaySkeleton* g_drawingOverlaySkeleton = nullptr;
 std::unordered_set<CustomSkinCfg*> g_loadedCustomSkins;
 bool g_skinTxdPoolFull = false;
-std::vector<CPed*> g_overlayRenderPeds;
-bool g_overlayRenderHookInstalled = false;
 }
 
 void InvalidateCustomSkinLookupCache() {
@@ -351,34 +325,16 @@ void OrcReleaseCustomSkinTxd(int txdSlot) {
 }
 
 static void DestroyCustomSkinInstance(CustomSkinCfg& s) {
-    if (s.rwObject) {
-        auto* clump = reinterpret_cast<RpClump*>(s.rwObject);
-        OrcTextureRemapForgetOverlayClump(clump, s.txdSlot);
-        g_overlaySkeletons.erase(clump);
+    if (s.rwObject)
         g_loadedCustomSkins.erase(&s);
-    }
     OrcDestroyRwObjectInstance(s.rwObject);
     OrcReleaseCustomSkinTxd(s.txdSlot);
     s.txdSlot = -1;
     s.retryLoadAt = 0;
 }
 
-static void DestroyStandardSkinInstance(StandardSkinCfg& s) {
-    if (s.rwObject) {
-        auto* clump = reinterpret_cast<RpClump*>(s.rwObject);
-        OrcTextureRemapForgetOverlayClump(clump, s.loadedModel ? s.loadedModel->m_nTxdIndex : -1);
-        g_overlaySkeletons.erase(clump);
-    }
-    OrcDestroyRwObjectInstance(s.rwObject);
-    if (s.loadedModel) {
-        s.loadedModel->RemoveRef();
-        s.loadedModel = nullptr;
-    }
-    s.retryLoadAt = 0;
-}
-
 void OrcSkinsPruneUnusedAssets() {
-    if (g_loadedCustomSkins.empty() && g_standardSkins.empty())
+    if (g_loadedCustomSkins.empty())
         return;
 
     const uint32_t now = GetTickCount();
@@ -387,8 +343,7 @@ void OrcSkinsPruneUnusedAssets() {
         return;
     lastPrune = now;
 
-    constexpr uint32_t kTemplateIdleMs = 30000;
-    const uint32_t customIdleMs = g_skinTxdPoolFull ? 1000 : kTemplateIdleMs;
+    const uint32_t customIdleMs = g_skinTxdPoolFull ? 1000 : 30000;
     g_skinTxdPoolFull = false;
     auto* pool = CTxdStore::ms_pTxdPool;
     if (pool) {
@@ -401,11 +356,6 @@ void OrcSkinsPruneUnusedAssets() {
             if (txd && txd->m_wRefsCount == 1)
                 DestroyCustomSkinInstance(*skin);
         }
-    }
-
-    for (auto& skin : g_standardSkins) {
-        if (skin.rwObject && now - skin.lastUseAt >= kTemplateIdleMs)
-            DestroyStandardSkinInstance(skin);
     }
 }
 
@@ -517,49 +467,14 @@ bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s) {
         DestroyCustomSkinInstance(s);
         return fail("DFF clump load failed", s.dffPath.c_str());
     }
+    if (const char* reason = OrcSkinNativeValidateTemplate(clump)) {
+        DestroyCustomSkinInstance(s);
+        return fail(reason, s.dffPath.c_str());
+    }
     s.retryLoadAt = 0;
     s.lastUseAt = now;
     g_loadedCustomSkins.insert(&s);
     OrcLogInfo("skin \"%s\": clump loaded", s.name.c_str());
-    return true;
-}
-
-static bool EnsureStandardSkinLoaded(StandardSkinCfg& s) {
-    CBaseModelInfo* model = OrcIsValidStandardSkinModel(s.modelId) ? CModelInfo::GetModelInfo(s.modelId) : nullptr;
-    const uint32_t now = GetTickCount();
-    if (s.rwObject && model == s.loadedModel) {
-        s.lastUseAt = now;
-        return true;
-    }
-    if (s.rwObject)
-        DestroyStandardSkinInstance(s);
-    if (!model)
-        return false;
-
-    if (IsSkinLoadDeferred(s.retryLoadAt, now))
-        return false;
-    s.retryLoadAt = now + 250;
-    if (!CStreaming::HasModelLoaded(s.modelId) || !model->m_pRwObject) {
-        CStreaming::RequestModel(s.modelId, 0);
-        return false;
-    }
-
-    RwObject* instance = model->CreateInstance();
-    if (!instance || instance->type != rpCLUMP) {
-        OrcDestroyRwObjectInstance(instance);
-        if (!s.loadFailedLogged) {
-            s.loadFailedLogged = true;
-            OrcLogError("standard skin \"%s\" [%d]: CreateInstance failed or non-clump", s.dffName.c_str(), s.modelId);
-        }
-        return false;
-    }
-
-    model->AddRef();
-    s.loadedModel = model;
-    s.rwObject = instance;
-    s.lastUseAt = now;
-    s.loadFailedLogged = false;
-    OrcLogInfo("standard skin \"%s\" [%d]: clump loaded", s.dffName.c_str(), s.modelId);
     return true;
 }
 
@@ -614,13 +529,8 @@ static std::string StandardSkinIniSection(const char* dffName) {
 
 StandardSkinCfg* OrcGetStandardSkinCfgByModelId(int modelId, bool createIfMissing) {
     for (auto& s : g_standardSkins) {
-        if (s.modelId == modelId) {
-            if (!OrcIsValidStandardSkinModel(modelId)) {
-                DestroyStandardSkinInstance(s);
-                return nullptr;
-            }
-            return &s;
-        }
+        if (s.modelId == modelId)
+            return OrcIsValidStandardSkinModel(modelId) ? &s : nullptr;
     }
     if (!createIfMissing || !OrcIsValidStandardSkinModel(modelId))
         return nullptr;
@@ -636,8 +546,6 @@ StandardSkinCfg* OrcGetStandardSkinCfgByModelId(int modelId, bool createIfMissin
 
 void LoadStandardSkinsFromIni() {
     g_uiStdSkinEditModelId = -1;
-    for (auto& s : g_standardSkins)
-        DestroyStandardSkinInstance(s);
     g_standardSkins.clear();
     InvalidateStandardSkinLookupCache();
 
@@ -759,11 +667,6 @@ void SaveStandardSkinCfgToIni(const StandardSkinCfg& s) {
 
 void OrcAppendSkinFeatureIniValues(std::vector<OrcIniValue>& values) {
     AddIniInt(values, "Features", "SkinMode", g_skinModeEnabled ? 1 : 0);
-    AddIniValue(values, "Features", "SkinCustomMode",
-        g_skinCustomMode == SKIN_CUSTOM_MODE_OVERLAY ? "overlay" : "native");
-    AddIniValue(values, "Features", "SkinNativeFallback",
-        g_skinNativeFallback == SKIN_NATIVE_FALLBACK_OVERLAY ? "overlay" : "vanilla");
-    AddIniInt(values, "Features", "SkinHideBasePed", g_skinHideBasePed ? 1 : 0);
     AddIniInt(values, "Features", "SkinNickMode", g_skinNickMode ? 1 : 0);
     AddIniInt(values, "Features", "SkinLocalPreferSelected", g_skinLocalPreferSelected ? 1 : 0);
     AddIniInt(values, "Features", "SkinTextureRemap", g_skinTextureRemapEnabled ? 1 : 0);
@@ -1050,297 +953,14 @@ OrcResolvedPedSkin OrcResolveSkinForPed(CPed* ped, CPlayerPed* localPlayer) {
     return OrcResolveSkinForPedModel(ped, localPlayer, ped ? (int)ped->m_nModelIndex : -1);
 }
 
-namespace {
-constexpr uintptr_t kEntityClumpRenderCall = 0x53439C;
-constexpr uintptr_t kRwClumpRender = 0x749B20;
-
-bool IsOverlayModeEnabled() {
-    return g_overlayRenderHookInstalled && !OrcIsRuntimeShuttingDown() && g_enabled &&
-        (g_skinModeEnabled || g_skinRandomFromPools) &&
-        (g_skinCustomMode == SKIN_CUSTOM_MODE_OVERLAY || g_skinNativeFallback == SKIN_NATIVE_FALLBACK_OVERLAY);
-}
-
-RpAtomic* DrawFadedOverlayAtomic(RpAtomic* atomic, int alpha, unsigned char* previousAlphas) {
-    RpGeometry& geometry = *atomic->geometry;
-    const auto savedFlags = geometry.flags;
-    auto& materials = geometry.matList;
-    int saved = 0;
-    RpAtomic* result = nullptr;
-    __try {
-        geometry.flags |= rpGEOMETRYMODULATEMATERIALCOLOR;
-        for (; saved < materials.numMaterials; ++saved) {
-            if (auto* material = materials.materials[saved]) {
-                previousAlphas[saved] = material->color.alpha;
-                if (material->color.alpha > alpha)
-                    material->color.alpha = static_cast<RwUInt8>(alpha);
-            }
-        }
-        result = AtomicDefaultRenderCallBack(atomic);
-    } __finally {
-        while (saved > 0) {
-            --saved;
-            if (auto* material = materials.materials[saved])
-                material->color.alpha = previousAlphas[saved];
-        }
-        geometry.flags = savedFlags;
-    }
-    return result;
-}
-
-RpAtomic* DrawOverlayAtomic(RpAtomic* atomic) {
-    const int alpha = CVisibilityPlugins::GetClumpAlpha(RpAtomicGetClump(atomic));
-    if (alpha <= 0)
-        return atomic;
-    if (alpha >= 255 || atomic->geometry->matList.numMaterials <= 0)
-        return AtomicDefaultRenderCallBack(atomic);
-
-    std::array<unsigned char, 64> inlineAlphas;
-    const auto count = static_cast<size_t>(atomic->geometry->matList.numMaterials);
-    if (count <= inlineAlphas.size())
-        return DrawFadedOverlayAtomic(atomic, alpha, inlineAlphas.data());
-    std::vector<unsigned char> alphas(count);
-    return DrawFadedOverlayAtomic(atomic, alpha, alphas.data());
-}
-
-RpAtomic* DrawSkinnedOverlayAtomic(RpAtomic* atomic) {
-    auto* skeleton = g_drawingOverlaySkeleton;
-    if (!skeleton)
-        return DrawOverlayAtomic(atomic);
-
-    // D3D9 caches the palette by hierarchy and atomic frame within each camera update.
-    // Consecutive draws of the same template still need a new palette for each ped.
-    skeleton->useAlternate = !skeleton->useAlternate;
-    auto* drawHierarchy = skeleton->useAlternate ? &skeleton->alternate : skeleton->hierarchy;
-    RpSkinAtomicSetHAnimHierarchy(atomic, drawHierarchy);
-    __try {
-        return DrawOverlayAtomic(atomic);
-    } __finally {
-        RpSkinAtomicSetHAnimHierarchy(atomic, skeleton->hierarchy);
-    }
-}
-
-struct OverlaySetup {
-    RpHAnimHierarchy* hierarchy;
-    bool valid = true;
-    bool hasSkinnedAtomic = false;
-};
-
-RpAtomic* PrepareOverlayAtomic(RpAtomic* atomic, void* userData) {
-    auto& setup = *static_cast<OverlaySetup*>(userData);
-    auto* geometry = RpAtomicGetGeometry(atomic);
-    if (!geometry) {
-        setup.valid = false;
-        return atomic;
-    }
-    if (auto* skin = RpSkinGeometryGetSkin(geometry)) {
-        const auto bones = RpSkinGetNumBones(skin);
-        if (bones != static_cast<unsigned>(setup.hierarchy->numNodes) ||
-            !RpSkinGetSkinToBoneMatrices(skin) || !RpSkinAtomicSetType(atomic, rpSKINTYPEGENERIC)) {
-            setup.valid = false;
-            return atomic;
-        }
-        RpSkinAtomicSetHAnimHierarchy(atomic, setup.hierarchy);
-        if (RpAtomicGetFlags(atomic) & rpATOMICRENDER)
-            setup.hasSkinnedAtomic = true;
-        CVisibilityPlugins::SetAtomicRenderCallback(atomic, &DrawSkinnedOverlayAtomic);
-    } else {
-        CVisibilityPlugins::SetAtomicRenderCallback(atomic, &DrawOverlayAtomic);
-    }
-    return atomic;
-}
-
-bool HasSkinPalette(const RpHAnimHierarchy* hierarchy) {
-    return hierarchy && hierarchy->numNodes > 0 && hierarchy->pNodeInfo && hierarchy->pMatrixArray;
-}
-
-OverlaySkeleton* GetOverlaySkeleton(RpClump* clump) {
-    const auto [entry, inserted] = g_overlaySkeletons.try_emplace(clump);
-    auto& skeleton = entry->second;
-    if (inserted) {
-        auto* hierarchy = GetAnimHierarchyFromClump(clump);
-        if (HasSkinPalette(hierarchy)) {
-            OverlaySetup setup{hierarchy};
-            RpClumpForAllAtomics(clump, PrepareOverlayAtomic, &setup);
-            if (setup.valid && setup.hasSkinnedAtomic)
-                skeleton.hierarchy = hierarchy;
-        }
-        if (!skeleton.hierarchy)
-            OrcLogError("skin overlay: clump %p lacks a compatible skinned hierarchy", clump);
-    }
-    return skeleton.hierarchy ? &skeleton : nullptr;
-}
-
-bool MatchOverlayPalette(RpHAnimHierarchy* source, RpHAnimHierarchy* target, bool copy) {
-    if (!HasSkinPalette(source) || !target)
-        return false;
-    for (int i = 0; i < target->numNodes; ++i) {
-        const int bone = target->pNodeInfo[i].nodeID;
-        int sourceIndex = i;
-        if (i >= source->numNodes || source->pNodeInfo[i].nodeID != bone)
-            sourceIndex = RpHAnimIDGetIndex(source, bone);
-        if (sourceIndex < 0 || sourceIndex >= source->numNodes)
-            return false;
-        if (copy)
-            target->pMatrixArray[i] = source->pMatrixArray[sourceIndex];
-    }
-    if (copy) {
-        target->flags = (target->flags & ~rpHANIMHIERARCHYLOCALSPACEMATRICES) |
-            (source->flags & rpHANIMHIERARCHYLOCALSPACEMATRICES);
-    }
-    return true;
-}
-
-bool ResolveOverlaySkin(CPed* ped, bool load, OrcNativeSkinActiveInfo& out) {
-    OrcNativeSkinActiveInfo active;
-    if (OrcSkinNativeGetActiveInfo(ped, active))
-        return false;
-
-    const auto skin = OrcResolveSkinForPed(ped, FindPlayerPed(0));
-    const bool overlay = g_skinCustomMode == SKIN_CUSTOM_MODE_OVERLAY;
-    if (auto* asset = skin.custom; asset && (overlay || OrcSkinNativeShouldOverlayFallback(ped, asset))) {
-        if (load && !OrcEnsureCustomSkinLoaded(*asset))
-            return false;
-        out.clump = reinterpret_cast<RpClump*>(asset->rwObject);
-        out.dffName = asset->remapKey.empty() ? asset->name.c_str() : asset->remapKey.c_str();
-        out.fallbackDffName = asset->remapFallbackKey.empty() ? nullptr : asset->remapFallbackKey.c_str();
-        out.txdSlot = asset->txdSlot;
-    } else if (auto* asset = skin.standard; asset && (overlay || OrcSkinNativeShouldOverlayFallback(ped, asset))) {
-        if (load && !EnsureStandardSkinLoaded(*asset))
-            return false;
-        if (!asset->loadedModel)
-            return false;
-        out.clump = reinterpret_cast<RpClump*>(asset->rwObject);
-        out.dffName = asset->dffName.c_str();
-        out.txdSlot = asset->loadedModel->m_nTxdIndex;
-    }
-    return out.clump != nullptr;
-}
-
-bool DrawSkinOverlay(CPed* ped, RpClump* sourceClump) {
-    OrcNativeSkinActiveInfo overlay;
-    if (!ResolveOverlaySkin(ped, true, overlay) || ped->m_pRwClump != sourceClump)
-        return false;
-
-    auto* sourceFrame = RpClumpGetFrame(sourceClump);
-    auto* targetFrame = RpClumpGetFrame(overlay.clump);
-    auto* skeleton = GetOverlaySkeleton(overlay.clump);
-    if (skeleton && skeleton->drawing)
-        return false;
-    if (!sourceFrame || !targetFrame || !skeleton ||
-        !MatchOverlayPalette(GetAnimHierarchyFromSkinClump(sourceClump), skeleton->hierarchy, true)) {
-        OrcLogInfoThrottled(946u, 5000u, "skin overlay: incompatible pose model=%d dff=%s",
-            ped->m_nModelIndex, overlay.dffName);
-        return false;
-    }
-
-    const int alpha = CVisibilityPlugins::GetClumpAlpha(sourceClump);
-    if (alpha <= 0)
-        return true;
-    auto* previousSkeleton = g_drawingOverlaySkeleton;
-    bool lit = false;
-    skeleton->drawing = true;
-    __try {
-        CVisibilityPlugins::SetClumpAlpha(overlay.clump, alpha);
-        RwFrameTransform(targetFrame, RwFrameGetMatrix(sourceFrame), rwCOMBINEREPLACE);
-        skeleton->alternate = *skeleton->hierarchy;
-        lit = OrcTryPedSetupLighting(ped);
-        CVector boundCentre{};
-        ped->GetBoundCentre(boundCentre);
-        OrcApplyAttachmentLightingForPed(ped, boundCentre, 1.0f);
-        __try {
-            OrcTextureRemapApplyToClumpBefore(ped, overlay.clump, overlay.dffName, overlay.fallbackDffName, overlay.txdSlot);
-            g_drawingOverlaySkeleton = skeleton;
-            return RpClumpRender(overlay.clump) != nullptr;
-        } __finally {
-            g_drawingOverlaySkeleton = previousSkeleton;
-            OrcTextureRemapRestoreAfter();
-        }
-    } __finally {
-        skeleton->drawing = false;
-        if (lit) {
-            OrcTryPedRemoveLighting(ped, lit);
-            // CEntity::Render returns to CPed::Render, which still draws the held weapon.
-            OrcTryPedSetupLighting(ped);
-        }
-    }
-}
-
-RpClump* __cdecl RenderClumpWithSkinOverlay(RpClump* clump) {
-    CPed* ped = g_overlayRenderPeds.empty() ? nullptr : g_overlayRenderPeds.back();
-    if (ped && ped->m_pRwClump == clump) {
-        bool rendered = false;
-        __try {
-            rendered = DrawSkinOverlay(ped, clump);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            OrcLogInfoThrottled(947u, 5000u, "skin overlay: draw SEH ex=0x%08X", GetExceptionCode());
-        }
-        if (rendered && g_skinHideBasePed)
-            return clump;
-    }
-    return RpClumpRender(clump);
-}
-
-uintptr_t ReadEntityClumpRenderTarget() {
-    if (plugin::patch::GetUChar(kEntityClumpRenderCall) != 0xE8)
-        return 0;
-    return kEntityClumpRenderCall + 5 + plugin::patch::GetInt(kEntityClumpRenderCall + 1);
-}
-}
-
-void OrcSkinsInstallOverlayRenderHook() {
-    if (g_overlayRenderHookInstalled)
-        return;
-    // CPed::Render's two CEntity::Render calls are enclosed by pedRenderEvent.
-    if (ReadEntityClumpRenderTarget() != kRwClumpRender) {
-        OrcLogError("skin overlay: unexpected CEntity::Render clump call at 0x%08X",
-            static_cast<unsigned>(kEntityClumpRenderCall));
-        return;
-    }
-    plugin::patch::RedirectCall(kEntityClumpRenderCall, reinterpret_cast<void*>(&RenderClumpWithSkinOverlay));
-    g_overlayRenderHookInstalled =
-        ReadEntityClumpRenderTarget() == reinterpret_cast<uintptr_t>(&RenderClumpWithSkinOverlay);
-    if (g_overlayRenderHookInstalled)
-        OrcLogInfo("skin overlay: using the game's ped clump render pass");
-    else
-        OrcLogError("skin overlay: could not attach to CEntity::Render");
-}
-
-bool OrcSkinsGetOverlayTextureRemapInfo(CPed* ped, OrcNativeSkinActiveInfo& out) {
-    if (!IsOverlayModeEnabled() || !ped || !ped->m_pRwClump)
-        return false;
-    out = {};
-    if (!ResolveOverlaySkin(ped, false, out))
-        return false;
-    auto* skeleton = GetOverlaySkeleton(out.clump);
-    return skeleton && MatchOverlayPalette(GetAnimHierarchyFromSkinClump(ped->m_pRwClump), skeleton->hierarchy, false);
-}
-
-void OrcSkinsOnPedRenderBefore(CPed* ped) {
-    if (IsOverlayModeEnabled() || !g_overlayRenderPeds.empty())
-        g_overlayRenderPeds.push_back(ped);
-}
-
-void OrcSkinsOnPedRenderAfter(CPed* ped) {
-    if (!g_overlayRenderPeds.empty() && g_overlayRenderPeds.back() == ped)
-        g_overlayRenderPeds.pop_back();
-}
-
-void OrcSkinsReleaseAllInstancesAndPreview() {
+void OrcSkinsReleaseAssets() {
     OrcSkinNativeOnSkinAssetsReleased();
     for (auto& s : g_customSkins) DestroyCustomSkinInstance(s);
-    for (auto& s : g_standardSkins) DestroyStandardSkinInstance(s);
     ReleaseRandomPoolSkinInstances();
 }
 
 void OrcSkinsShutdown() {
     OrcSkinNativeShutdown();
-    g_overlayRenderPeds.clear();
-    if (g_overlayRenderHookInstalled &&
-        ReadEntityClumpRenderTarget() == reinterpret_cast<uintptr_t>(&RenderClumpWithSkinOverlay)) {
-        plugin::patch::RedirectCall(kEntityClumpRenderCall, kRwClumpRender);
-    }
-    g_overlayRenderHookInstalled = false;
     for (auto& s : g_customSkins) DestroyCustomSkinInstance(s);
-    for (auto& s : g_standardSkins) DestroyStandardSkinInstance(s);
     DestroyAllRandomPoolSkins();
 }

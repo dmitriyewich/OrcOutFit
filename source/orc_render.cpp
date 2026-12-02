@@ -9,15 +9,7 @@
 #include "orc_log.h"
 
 #include <cmath>
-#include <cstring>
 #include <cstdint>
-
-namespace {
-
-constexpr size_t kEntityRemoveLightingVtableSlot = 20u;
-using EntityRemoveLightingFn = void(__thiscall*)(CPed*, bool);
-
-} // namespace
 
 static bool OrcRwPointerLooksReadable(const void* ptr) {
     return reinterpret_cast<uintptr_t>(ptr) >= 0x10000u;
@@ -32,48 +24,17 @@ RwMatrix* OrcGetBoneMatrix(CPed* ped, int boneNodeId) {
     return &h->pMatrixArray[id];
 }
 
-void OrcApplyAttachmentLightingForPed(CPed* ped, const CVector& sampleWorldPos, float colourScale) {
+void OrcApplyAttachmentLightingForPed(CPed* ped, const CVector& sampleWorldPos) {
     if (!ped) return;
     ActivateDirectional();
     SetAmbientColours();
     float totalLighting = 0.0f;
     const float mult = CPointLights::GenerateLightsAffectingObject(&sampleWorldPos, &totalLighting, ped);
     (void)totalLighting;
-    float v = mult * colourScale;
+    float v = mult * 0.5f;
     if (v > 1.0f) v = 1.0f;
     if (v < 0.0f) v = 0.0f;
     SetLightColoursForPedsCarsAndObjects(v);
-}
-
-bool OrcTryPedSetupLighting(CPed* ped) {
-    if (!ped) return false;
-    __try {
-        return ped->SetupLighting();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        OrcLogError("SEH CPed::SetupLighting ex=0x%08X ped=%p", GetExceptionCode(), ped);
-        return false;
-    }
-}
-
-void OrcTryPedRemoveLighting(CPed* ped, bool lightingWasSetup) {
-    if (!ped) return;
-    __try {
-        void** vtable = *reinterpret_cast<void***>(ped);
-        auto removeLighting = vtable
-            ? reinterpret_cast<EntityRemoveLightingFn>(vtable[kEntityRemoveLightingVtableSlot])
-            : nullptr;
-        if (!removeLighting) {
-            static bool missingLogged = false;
-            if (!missingLogged) {
-                missingLogged = true;
-                OrcLogError("CPed::RemoveLighting missing ped=%p", ped);
-            }
-            return;
-        }
-        removeLighting(ped, lightingWasSetup);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        OrcLogError("SEH CPed::RemoveLighting ex=0x%08X ped=%p", GetExceptionCode(), ped);
-    }
 }
 
 RwFrame* OrcGetRwFrameParentSafe(RwFrame* frame) {

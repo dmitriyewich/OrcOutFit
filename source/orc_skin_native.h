@@ -15,11 +15,10 @@ struct OrcNativeSkinActiveInfo {
 };
 
 void OrcSkinNativeUpdateForPeds(CPlayerPed* localPlayer);
+const char* OrcSkinNativeValidateTemplate(RpClump* clump);
 void OrcSkinNativeInstallHooks();
 void OrcSkinNativeOnPedSetModel(CPed* ped, int modelId);
 void OrcSkinNativeClearRuntimeState();
 void OrcSkinNativeOnSkinAssetsReleased();
 void OrcSkinNativeShutdown();
 bool OrcSkinNativeGetActiveInfo(CPed* ped, OrcNativeSkinActiveInfo& out);
-bool OrcSkinNativeShouldOverlayFallback(CPed* ped, const CustomSkinCfg* skin);
-bool OrcSkinNativeShouldOverlayFallback(CPed* ped, const StandardSkinCfg* skin);

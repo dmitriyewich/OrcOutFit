@@ -48,7 +48,6 @@ struct PedNativeSkinState {
     int baseTxdSlot = -1;
     RpClump* appliedClump = nullptr;
     bool failed = false;
-    bool overlayFallback = false;
     bool baseTxdRefAdded = false;
     bool targetTxdRefAdded = false;
     bool lateSetModelAllowed = false;
@@ -343,7 +342,7 @@ static bool HaveSameSkeleton(RpClump* previous, RpClump* replacement) {
     if (!previous || !replacement)
         return false;
     const auto* oldHierarchy = GetAnimHierarchyFromSkinClump(previous);
-    const auto* newHierarchy = GetAnimHierarchyFromSkinClump(replacement);
+    const auto* newHierarchy = GetAnimHierarchyFromClump(replacement);
     if (!oldHierarchy || !newHierarchy || oldHierarchy->numNodes != newHierarchy->numNodes ||
         !oldHierarchy->pNodeInfo || !newHierarchy->pNodeInfo)
         return false;
@@ -547,32 +546,6 @@ static NativeSkinTarget DescribeNativeTarget(const OrcResolvedPedSkin& resolved)
     return target;
 }
 
-static bool IsNativePedTemplate(RwObject* object) {
-    if (!object || object->type != rpCLUMP)
-        return false;
-
-    auto* clump = reinterpret_cast<RpClump*>(object);
-    RpAtomic* first = GetFirstAtomic(clump);
-    RpSkin* skin = first && first->geometry ? RpSkinGeometryGetSkin(first->geometry) : nullptr;
-    auto* hierarchy = skin ? GetAnimHierarchyFromSkinClump(clump) : nullptr;
-    if (!hierarchy || !hierarchy->pNodeInfo || !hierarchy->currentAnim || !hierarchy->pMatrixArray)
-        return false;
-
-    // RpAnimBlendClumpInit (0x4D6510) uses a stack buffer for 64 bind positions.
-    const unsigned int count = RpSkinGetNumBones(skin);
-    if (count == 0 || count > 64 || hierarchy->numNodes != static_cast<int>(count) ||
-        hierarchy->currentAnim->numNodes != hierarchy->numNodes || !RpSkinGetSkinToBoneMatrices(skin))
-        return false;
-
-    // RpAnimBlendClumpFillFrameArray uses these GTA tags without checking a missing index.
-    constexpr int requiredTags[] = { 3, 5, 32, 22, 34, 24, 41, 51, 43, 53, 52, 42, 33, 23, 31, 21, 4, 8 };
-    for (const int tag : requiredTags) {
-        if (RpHAnimIDGetIndex(hierarchy, tag) < 0)
-            return false;
-    }
-    return true;
-}
-
 static const char* LoadNativeTarget(const OrcResolvedPedSkin& resolved, NativeSkinTarget& target, bool& retryable) {
     if (resolved.custom) {
         CustomSkinCfg& skin = *resolved.custom;
@@ -582,25 +555,23 @@ static const char* LoadNativeTarget(const OrcResolvedPedSkin& resolved, NativeSk
         }
         target.txdSlot = skin.txdSlot;
         target.rwObject = skin.rwObject;
-    } else {
-        const int targetModel = target.standardModelId;
-        if (!OrcIsValidStandardSkinModel(targetModel))
-            return "invalid standard ped model";
-        if (!LoadBaseModelForSetModel(targetModel)) {
-            retryable = true;
-            return "standard ped model not loaded";
-        }
-
-        CBaseModelInfo* targetMi = CModelInfo::GetModelInfo(targetModel);
-        if (!targetMi)
-            return "standard ped model info unavailable";
-        target.txdSlot = targetMi->m_nTxdIndex;
-        target.rwObject = targetMi->m_pRwObject;
+        return nullptr;
     }
 
-    if (!IsNativePedTemplate(target.rwObject))
-        return "incompatible GTA ped skin hierarchy";
-    return nullptr;
+    const int targetModel = target.standardModelId;
+    if (!OrcIsValidStandardSkinModel(targetModel))
+        return "invalid standard ped model";
+    if (!LoadBaseModelForSetModel(targetModel)) {
+        retryable = true;
+        return "standard ped model not loaded";
+    }
+
+    CBaseModelInfo* targetMi = CModelInfo::GetModelInfo(targetModel);
+    if (!targetMi || !targetMi->m_pRwObject || targetMi->m_pRwObject->type != rpCLUMP)
+        return "standard ped clump unavailable";
+    target.txdSlot = targetMi->m_nTxdIndex;
+    target.rwObject = targetMi->m_pRwObject;
+    return OrcSkinNativeValidateTemplate(reinterpret_cast<RpClump*>(target.rwObject));
 }
 
 static void StoreAppliedNativeState(PedNativeSkinState&& state, RpClump* clump) {
@@ -613,20 +584,20 @@ static void MarkNativeFailure(CPed* ped,
     int baseModelId,
     const NativeSkinTarget& target,
     const char* reason,
-    bool overlayFallback,
     bool lateSetModelAllowed,
     bool retryable = false) {
-    PedNativeSkinState state;
-    FillNativeStateFromTarget(state, ped, key, baseModelId, target, lateSetModelAllowed);
-    state.failed = true;
-    state.overlayFallback = overlayFallback;
-    if (retryable && lateSetModelAllowed)
-        state.retryAfterMs = GetTickCount() + kNativeSkinFailureRetryMs;
-    const bool usesOverlayFallback = overlayFallback && g_skinNativeFallback == SKIN_NATIVE_FALLBACK_OVERLAY;
-    ReplaceNativeState(key, std::move(state));
+    if (lateSetModelAllowed) {
+        PedNativeSkinState state;
+        FillNativeStateFromTarget(state, ped, key, baseModelId, target, true);
+        state.failed = true;
+        if (retryable)
+            state.retryAfterMs = GetTickCount() + kNativeSkinFailureRetryMs;
+        ReplaceNativeState(key, std::move(state));
+    } else {
+        EraseNativeStateByKey(key);
+    }
 
-    OrcLogError("native skin: fallback=%s ped=%p base=%d kind=%s skin=%s reason=%s",
-        usesOverlayFallback ? "overlay" : "vanilla",
+    OrcLogError("native skin: fallback=vanilla ped=%p base=%d kind=%s skin=%s reason=%s",
         ped,
         baseModelId,
         NativeTargetKindName(target.kind),
@@ -643,9 +614,6 @@ static void DeferNativeApply(CPed* ped, int key, int baseModelId, const NativeSk
     }
 
     FillNativeStateFromTarget(state, ped, key, baseModelId, target, true);
-    state.appliedClump = nullptr;
-    state.failed = false;
-    state.overlayFallback = false;
     state.retryAfterMs = GetTickCount() + kNativeSkinRetryMs;
 
     auto result = ReplaceNativeState(key, std::move(state));
@@ -775,7 +743,7 @@ static bool ApplyNativeSkin(CPed* ped, int ref, int baseModelId, CBaseModelInfo*
             TryDeletePedClump(ped);
             TrySetPedModel(ped, baseModelId);
         }
-        MarkNativeFailure(ped, ref, baseModelId, target, failure, target.rwObject != nullptr, lateAllowed, retryable);
+        MarkNativeFailure(ped, ref, baseModelId, target, failure, lateAllowed, retryable);
         return false;
     }
 
@@ -803,7 +771,7 @@ static bool ApplyNativeSkin(CPed* ped, int ref, int baseModelId, CBaseModelInfo*
         ReleaseNativeBaseTxdRef(pending);
         ReleaseNativeTargetTxdRef(pending);
         if (oldRemoved)
-            MarkNativeFailure(ped, ref, baseModelId, target, "SetModelIndex did not produce a replacement clump", true, lateAllowed);
+            MarkNativeFailure(ped, ref, baseModelId, target, "SetModelIndex did not produce a replacement clump", lateAllowed);
         return false;
     }
 
@@ -860,11 +828,11 @@ static void UpdateNativePed(CPed* ped, CPlayerPed* localPlayer) {
     }
 
     if (!OrcIsValidStandardSkinModel(baseModelId)) {
-        MarkNativeFailure(ped, ref, baseModelId, target, "invalid base ped model", false, true);
+        MarkNativeFailure(ped, ref, baseModelId, target, "invalid base ped model", true);
         return;
     }
     if (!LoadBaseModelForSetModel(baseModelId)) {
-        MarkNativeFailure(ped, ref, baseModelId, target, "base ped model unavailable", false, true, true);
+        MarkNativeFailure(ped, ref, baseModelId, target, "base ped model unavailable", true, true);
         return;
     }
 
@@ -903,7 +871,7 @@ static void __fastcall CPedSetModelIndex_Detour(CPed* ped, void*, unsigned int m
         g_CPedSetModelIndex_Orig(ped, modelId);
         return;
     }
-    if (!g_enabled || g_skinCustomMode != SKIN_CUSTOM_MODE_NATIVE || (!g_skinModeEnabled && !g_skinRandomFromPools)) {
+    if (!g_enabled || (!g_skinModeEnabled && !g_skinRandomFromPools)) {
         g_CPedSetModelIndex_Orig(ped, modelId);
         if (!g_nativeSkinStates.empty())
             EraseNativeStateByKey(NativePedRef(ped));
@@ -919,6 +887,46 @@ static void __fastcall CPedSetModelIndex_Detour(CPed* ped, void*, unsigned int m
 }
 
 } // namespace
+
+const char* OrcSkinNativeValidateTemplate(RpClump* clump) {
+    if (!clump)
+        return "missing ped clump";
+
+    RpAtomic* first = GetFirstAtomic(clump);
+    RpSkin* skin = first && first->geometry ? RpSkinGeometryGetSkin(first->geometry) : nullptr;
+    if (!skin)
+        return "missing Skin on first ped atomic";
+
+    // CreateInstance binds HAnim only to the first atomic of the clone.
+    int skinnedAtomics = 0;
+    RpClumpForAllAtomics(clump, [](RpAtomic* atomic, void* data) -> RpAtomic* {
+        auto& count = *static_cast<int*>(data);
+        if (atomic->geometry && RpSkinGeometryGetSkin(atomic->geometry) && ++count > 1)
+            return nullptr;
+        return atomic;
+    }, &skinnedAtomics);
+    if (skinnedAtomics > 1)
+        return "multiple skinned atomics in ped clump";
+
+    // Raw DFFs store HAnim on frames before CreateInstance binds it to the clone.
+    auto* hierarchy = GetAnimHierarchyFromClump(clump);
+    if (!hierarchy || !hierarchy->pNodeInfo || !hierarchy->currentAnim || !hierarchy->pMatrixArray)
+        return "missing HAnim hierarchy or matrices in ped frames";
+
+    // RpAnimBlendClumpInit (0x4D6510) uses a stack buffer for 64 bind positions.
+    const unsigned int count = RpSkinGetNumBones(skin);
+    if (count == 0 || count > 64 || hierarchy->numNodes != static_cast<int>(count) ||
+        hierarchy->currentAnim->numNodes != hierarchy->numNodes || !RpSkinGetSkinToBoneMatrices(skin))
+        return "invalid GTA ped skin bone count or bind matrices";
+
+    // RpAnimBlendClumpFillFrameArray uses these GTA tags without checking a missing index.
+    constexpr int requiredTags[] = { 3, 5, 32, 22, 34, 24, 41, 51, 43, 53, 52, 42, 33, 23, 31, 21, 4, 8 };
+    for (const int tag : requiredTags) {
+        if (RpHAnimIDGetIndex(hierarchy, tag) < 0)
+            return "missing GTA ped animation bone tag";
+    }
+    return nullptr;
+}
 
 void OrcSkinNativeInstallHooks() {
     if (g_nativeSetModelHookInstalled)
@@ -954,8 +962,7 @@ void OrcSkinNativeUpdateForPeds(CPlayerPed* localPlayer) {
     if (OrcIsRuntimeShuttingDown())
         return;
 
-    const bool nativeEnabled = g_enabled && g_skinCustomMode == SKIN_CUSTOM_MODE_NATIVE &&
-        (g_skinModeEnabled || g_skinRandomFromPools);
+    const bool nativeEnabled = g_enabled && (g_skinModeEnabled || g_skinRandomFromPools);
     if (TickElapsed(g_nativePruneAfterMs)) {
         if (nativeEnabled)
             PruneNativeStates();
@@ -1040,36 +1047,4 @@ bool OrcSkinNativeGetActiveInfo(CPed* ped, OrcNativeSkinActiveInfo& out) {
     out.dffName = state.remapKey.empty() ? state.skinName.c_str() : state.remapKey.c_str();
     out.fallbackDffName = state.remapFallbackKey.empty() ? nullptr : state.remapFallbackKey.c_str();
     return true;
-}
-
-bool OrcSkinNativeShouldOverlayFallback(CPed* ped, const CustomSkinCfg* skin) {
-    if (!ped || !skin || g_skinCustomMode != SKIN_CUSTOM_MODE_NATIVE ||
-        g_skinNativeFallback != SKIN_NATIVE_FALLBACK_OVERLAY) {
-        return false;
-    }
-    const int key = NativePedRef(ped);
-    auto it = g_nativeSkinStates.find(key);
-    if (it == g_nativeSkinStates.end())
-        return false;
-    const PedNativeSkinState& state = it->second;
-    return state.failed &&
-        state.overlayFallback &&
-        state.targetKind == NativeSkinTargetKind::Custom &&
-        state.baseModelId == ped->m_nModelIndex && state.skinName == skin->name;
-}
-
-bool OrcSkinNativeShouldOverlayFallback(CPed* ped, const StandardSkinCfg* skin) {
-    if (!ped || !skin || g_skinCustomMode != SKIN_CUSTOM_MODE_NATIVE ||
-        g_skinNativeFallback != SKIN_NATIVE_FALLBACK_OVERLAY) {
-        return false;
-    }
-    const int key = NativePedRef(ped);
-    auto it = g_nativeSkinStates.find(key);
-    if (it == g_nativeSkinStates.end())
-        return false;
-    const PedNativeSkinState& state = it->second;
-    return state.failed &&
-        state.overlayFallback &&
-        state.targetKind == NativeSkinTargetKind::Standard &&
-        state.baseModelId == ped->m_nModelIndex && state.standardModelId == skin->modelId;
 }

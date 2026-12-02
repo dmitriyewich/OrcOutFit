@@ -498,9 +498,6 @@ static void InitWeaponTypesAndStorage() {
         modelCacheEntries);
 }
 bool g_skinModeEnabled = false;
-int g_skinCustomMode = SKIN_CUSTOM_MODE_NATIVE;
-int g_skinNativeFallback = SKIN_NATIVE_FALLBACK_VANILLA;
-bool g_skinHideBasePed = true;
 bool g_skinNickMode = true;
 bool g_skinLocalPreferSelected = false;
 bool g_skinTextureRemapEnabled = false;
@@ -804,20 +801,6 @@ static void NormalizeCommand() {
     if (g_toggleCommand[0] != '/') g_toggleCommand.insert(g_toggleCommand.begin(), '/');
 }
 
-static int ParseSkinCustomMode(const char* text) {
-    const std::string value = OrcToLowerAscii(std::string(text ? text : ""));
-    if (value == "overlay" || value == "legacy" || value == "1")
-        return SKIN_CUSTOM_MODE_OVERLAY;
-    return SKIN_CUSTOM_MODE_NATIVE;
-}
-
-static int ParseSkinNativeFallback(const char* text) {
-    const std::string value = OrcToLowerAscii(std::string(text ? text : ""));
-    if (value == "overlay" || value == "1")
-        return SKIN_NATIVE_FALLBACK_OVERLAY;
-    return SKIN_NATIVE_FALLBACK_VANILLA;
-}
-
 static int ParseRandomPickMode(const char* text) {
     const std::string value = OrcToLowerAscii(std::string(text ? text : ""));
     if (value == "random_no_repeat" || value == "no_repeat" || value == "unique_random" || value == "2")
@@ -858,9 +841,6 @@ void LoadConfig() {
     const bool v_renderCustomObjects = ini.GetInt("Features", "CustomObjects", 1) != 0;
     const bool v_renderStandardObjects = ini.GetInt("Features", "StandardObjects", 1) != 0;
     const bool v_skinModeEnabled = ini.GetInt("Features", "SkinMode", 0) != 0;
-    const int v_skinCustomMode = ParseSkinCustomMode(ini.GetString("Features", "SkinCustomMode", "native").c_str());
-    const int v_skinNativeFallback = ParseSkinNativeFallback(ini.GetString("Features", "SkinNativeFallback", "vanilla").c_str());
-    const bool v_skinHideBasePed = ini.GetInt("Features", "SkinHideBasePed", 1) != 0;
     const bool v_skinNickMode = ini.GetInt("Features", "SkinNickMode", 1) != 0;
     // По умолчанию 1: пресеты `Weapons\<выбранный скин>.ini` для локального игрока, иначе часто остаётся basename модели
     // из стриминга (не совпадает с кастомным DFF вроде TRUTH) — Held выглядит «мёртвым».
@@ -978,9 +958,6 @@ void LoadConfig() {
     g_renderCustomObjects = v_renderCustomObjects;
     g_renderStandardObjects = v_renderStandardObjects;
     g_skinModeEnabled = v_skinModeEnabled;
-    g_skinCustomMode = v_skinCustomMode;
-    g_skinNativeFallback = v_skinNativeFallback;
-    g_skinHideBasePed = v_skinHideBasePed;
     g_skinNickMode = v_skinNickMode;
     g_skinLocalPreferSelected = v_skinLocalPreferSelected;
     g_skinTextureRemapEnabled = v_skinTextureRemapEnabled;
@@ -1164,9 +1141,6 @@ static void SaveDefaultConfig() {
           "CustomWeaponSoundMaxAlternatives=10\n"
           "CustomWeaponSoundDistantGain=0.0\n"
           "SkinMode=0\n"
-          "SkinCustomMode=native\n"
-          "SkinNativeFallback=vanilla\n"
-          "SkinHideBasePed=1\n"
           "SkinNickMode=1\n"
           "SkinLocalPreferSelected=1\n"
           "SkinTextureRemap=0\n"
@@ -1928,9 +1902,6 @@ static void AppendMainIniText(std::string& out) {
     AppendFormat(out, "CustomWeaponSoundMaxAlternatives=%d\n", g_weaponCustomSoundMaxAlternatives);
     AppendFormat(out, "CustomWeaponSoundDistantGain=%.2f\n", g_weaponCustomSoundDistantGain);
     AppendFormat(out, "SkinMode=%d\n", g_skinModeEnabled ? 1 : 0);
-    AppendFormat(out, "SkinCustomMode=%s\n", g_skinCustomMode == SKIN_CUSTOM_MODE_OVERLAY ? "overlay" : "native");
-    AppendFormat(out, "SkinNativeFallback=%s\n", g_skinNativeFallback == SKIN_NATIVE_FALLBACK_OVERLAY ? "overlay" : "vanilla");
-    AppendFormat(out, "SkinHideBasePed=%d\n", g_skinHideBasePed ? 1 : 0);
     AppendFormat(out, "SkinNickMode=%d\n", g_skinNickMode ? 1 : 0);
     AppendFormat(out, "SkinLocalPreferSelected=%d\n", g_skinLocalPreferSelected ? 1 : 0);
     AppendFormat(out, "SkinTextureRemap=%d\n", g_skinTextureRemapEnabled ? 1 : 0);
@@ -2253,7 +2224,7 @@ static void ReleaseRuntimeAttachmentInstances() {
     OrcWeaponClearLocalRendered();
     OrcWeaponClearOtherPedsRendered();
     OrcDestroyAllHeldWeaponReplacementInstances();
-    OrcSkinsReleaseAllInstancesAndPreview();
+    OrcSkinsReleaseAssets();
     OrcSkinNativeClearRuntimeState();
     OrcObjectsReleaseAllInstances();
 }
@@ -2489,11 +2460,10 @@ static void OnInitRw() {
     // DllMain других ASI уже завершились: цепляемся после их ранних hooks, а не даём им затереть наш entry.
     OrcWeaponEnsureHeldHooksInstalled();
     OrcWeaponEnsureFireFxHooksInstalled();
-    OrcSkinsInstallOverlayRenderHook();
 }
 static void OnDrawingEvent();
 static void OnPedRenderBefore(CPed* ped);
-static void OnPedRenderAfter(CPed* ped);
+static void OnPedRenderAfter(CPed*);
 static void OnGameProcessBegin();
 static void OnD3dLost() {
     OrcRestoreWeaponTextureOverrides();
@@ -2658,7 +2628,7 @@ static void OnDrawingEvent() {
             SetupDefaults();
             SaveDefaultConfig();
             LoadConfig();
-            OrcLogInfo("session start: skin path native SetModelIndex + overlay fallback");
+            OrcLogInfo("session start: skin path native SetModelIndex");
             OrcLogInfo("paths logfile=%s inifile=%s", OrcLogGetPath(), g_iniPath);
             DiscoverCustomObjectsAndEnsureIni();
             LoadStandardObjectsFromIni();
@@ -2764,15 +2734,13 @@ static void OnPedRenderBefore(CPed* ped) {
 
     OrcTextureRemapApplyBefore(ped);
     OrcPrepareHeldWeaponBeforeRender(ped);
-    OrcSkinsOnPedRenderBefore(ped);
 }
 
-static void OnPedRenderAfter(CPed* ped) {
+static void OnPedRenderAfter(CPed*) {
     if (g_orcRuntimeShuttingDown)
         return;
 
     OrcTextureRemapRestoreAfter();
-    OrcSkinsOnPedRenderAfter(ped);
 }
 
 static void OnGameProcessBegin() {

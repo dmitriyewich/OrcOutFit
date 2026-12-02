@@ -324,7 +324,7 @@ static RwTexture* ResolveGangHandTexture(CPed* ped, RwTexDictionary* hands) {
         return nullptr;
 
     OrcNativeSkinActiveInfo skin;
-    const bool hasReplacement = OrcSkinsGetOverlayTextureRemapInfo(ped, skin) || OrcSkinNativeGetActiveInfo(ped, skin);
+    const bool hasReplacement = OrcSkinNativeGetActiveInfo(ped, skin);
     if (hasReplacement) {
         if (RwTexDictionary* dict = GetTxdDictionaryByIndex(skin.txdSlot)) {
             if (skin.dffName && skin.dffName[0]) {
@@ -1256,16 +1256,8 @@ static PedTextureRemapState* EnsureActiveTextureRemapState(CPed* ped) {
     return EnsurePedTextureRemapState(ped);
 }
 
-static PedTextureRemapState* EnsureVisibleTextureRemapState(CPed* ped) {
-    OrcNativeSkinActiveInfo info;
-    if (OrcSkinsGetOverlayTextureRemapInfo(ped, info)) {
-        return EnsureTextureRemapState(ped, info.clump, info.dffName, info.fallbackDffName, info.txdSlot, true);
-    }
-    return EnsureActiveTextureRemapState(ped);
-}
-
 static PedTextureRemapState* EnsureLocalTextureRemapState() {
-    return EnsureVisibleTextureRemapState(FindPlayerPed(0));
+    return EnsureActiveTextureRemapState(FindPlayerPed(0));
 }
 
 static void FillTextureRemapPedInfo(const PedTextureRemapState& state, TextureRemapPedInfo& out) {
@@ -1529,13 +1521,6 @@ void OrcTextureRemapApplyBefore(CPed* ped) {
     ApplyTextureRemaps(ped, ped->m_pRwClump, EnsureActiveTextureRemapState(ped));
 }
 
-void OrcTextureRemapApplyToClumpBefore(CPed* ped, RpClump* clump, const char* dffName, const char* fallbackDffName, int txdIndex) {
-    TextureRemapBeginDraw();
-    if (!g_enabled || !g_skinTextureRemapEnabled || !ped || !clump || txdIndex < 0)
-        return;
-    ApplyTextureRemaps(ped, clump, EnsureTextureRemapState(ped, clump, dffName, fallbackDffName, txdIndex, true));
-}
-
 void OrcTextureRemapRestoreAfter() {
     if (g_textureRemapRestoreScopes.empty())
         return;
@@ -1561,19 +1546,6 @@ void OrcTextureRemapInvalidateStates() {
     g_textureRemapSequentialAssignments.clear();
     g_textureRemapNoRepeatStates.clear();
     g_textureRemapNoRepeatAssignments.clear();
-}
-
-void OrcTextureRemapForgetOverlayClump(RpClump* clump, int txdSlot) {
-    if (!clump)
-        return;
-    for (auto& ped : g_pedTextureRemaps) {
-        auto& replacements = ped.second.replacements;
-        const auto asset = replacements.find(txdSlot);
-        if (asset != replacements.end() && asset->second.clump == clump) {
-            ReleaseTextureRemapStateAssignments(asset->second);
-            replacements.erase(asset);
-        }
-    }
 }
 
 void OrcTextureRemapClearRuntimeState() {
@@ -1604,14 +1576,14 @@ void OrcTextureRemapOnPedSetModel(CPed* ped, int) {
 }
 
 extern "C" int32_t __declspec(dllexport) Ext_GetPedRemap(CPed* ped, int index) {
-    PedTextureRemapState* state = EnsureVisibleTextureRemapState(ped);
+    PedTextureRemapState* state = EnsureActiveTextureRemapState(ped);
     if (!state || index < 0 || index >= state->slotCount)
         return -1;
     return GetSelectedRemap(state->slots[(size_t)index]);
 }
 
 extern "C" void __declspec(dllexport) Ext_SetPedRemap(CPed* ped, int index, int num) {
-    PedTextureRemapState* state = EnsureVisibleTextureRemapState(ped);
+    PedTextureRemapState* state = EnsureActiveTextureRemapState(ped);
     if (!state || index < 0 || index >= state->slotCount)
         return;
     TextureRemapSlotState& s = state->slots[(size_t)index];
@@ -1619,7 +1591,7 @@ extern "C" void __declspec(dllexport) Ext_SetPedRemap(CPed* ped, int index, int 
 }
 
 extern "C" void __declspec(dllexport) Ext_SetAllPedRemaps(CPed* ped, int num) {
-    PedTextureRemapState* state = EnsureVisibleTextureRemapState(ped);
+    PedTextureRemapState* state = EnsureActiveTextureRemapState(ped);
     if (!state)
         return;
     for (int i = 0; i < state->slotCount; ++i) {

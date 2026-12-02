@@ -7,7 +7,6 @@
 #include <vector>
 
 struct RwObject;
-class CBaseModelInfo;
 
 // RpHAnim NODE IDs (same as in main / context.md)
 constexpr int BONE_PELVIS = 2;
@@ -101,26 +100,11 @@ struct StandardSkinCfg {
     bool bindToNick = false;
     std::string nickListCsv;
     std::vector<std::string> nicknames;
-    RwObject* rwObject = nullptr;
-    CBaseModelInfo* loadedModel = nullptr;
-    bool loadFailedLogged = false;
-    uint32_t retryLoadAt = 0;
-    uint32_t lastUseAt = 0;
 };
 
 enum SkinSelectedSource {
     SKIN_SELECTED_CUSTOM = 0,
     SKIN_SELECTED_STANDARD = 1,
-};
-
-enum SkinCustomMode {
-    SKIN_CUSTOM_MODE_NATIVE = 0,
-    SKIN_CUSTOM_MODE_OVERLAY = 1,
-};
-
-enum SkinNativeFallback {
-    SKIN_NATIVE_FALLBACK_VANILLA = 0,
-    SKIN_NATIVE_FALLBACK_OVERLAY = 1,
 };
 
 struct TextureRemapSlotInfo {
