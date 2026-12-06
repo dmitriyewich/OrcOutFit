@@ -259,9 +259,8 @@ static void PruneNativeStates() {
 static RpAtomic* NativePedAtomicCB(RpAtomic* atomic, void*) {
     if (!atomic)
         return atomic;
+    // Preserve the DFF material modulation flag, as CPedModelInfo::SetClump does.
     CVisibilityPlugins::SetAtomicRenderCallback(atomic, reinterpret_cast<RpAtomic*(__cdecl*)(RpAtomic*)>(kAddr_RenderPed));
-    if (atomic->geometry)
-        atomic->geometry->flags |= rpGEOMETRYMODULATEMATERIALCOLOR;
     return atomic;
 }
 

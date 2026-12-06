@@ -417,6 +417,27 @@ static bool IsSkinLoadDeferred(uint32_t retryAt, uint32_t now) {
     return retryAt && static_cast<int32_t>(retryAt - now) > 0;
 }
 
+static unsigned NormalizeUnmodulatedSkinMaterials(RpClump* clump) {
+    unsigned normalized = 0;
+    RpClumpForAllAtomics(clump, [](RpAtomic* atomic, void* data) -> RpAtomic* {
+        RpGeometry* geometry = atomic->geometry;
+        if (!geometry || (geometry->flags & rpGEOMETRYMODULATEMATERIALCOLOR))
+            return atomic;
+
+        // Some replacement shaders multiply texture RGB even when modulation is disabled in the DFF.
+        RpGeometryForAllMaterials(geometry, [](RpMaterial* material, void* count) -> RpMaterial* {
+            auto& color = material->color;
+            if (material->texture && material->texture->raster && color.red == 0 && color.green == 0 && color.blue == 0) {
+                color.red = color.green = color.blue = 255;
+                ++*static_cast<unsigned*>(count);
+            }
+            return material;
+        }, data);
+        return atomic;
+    }, &normalized);
+    return normalized;
+}
+
 bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s) {
     if (s.rwObject) {
         s.lastUseAt = GetTickCount();
@@ -471,6 +492,8 @@ bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s) {
         DestroyCustomSkinInstance(s);
         return fail(reason, s.dffPath.c_str());
     }
+    if (const unsigned normalized = NormalizeUnmodulatedSkinMaterials(clump))
+        OrcLogInfo("skin \"%s\": neutralized black RGB on %u unmodulated textured materials", s.name.c_str(), normalized);
     s.retryLoadAt = 0;
     s.lastUseAt = now;
     g_loadedCustomSkins.insert(&s);
