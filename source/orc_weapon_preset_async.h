@@ -19,25 +19,16 @@ void OrcBuildWeaponSkinPresetFromIniDocument(
     HeldWeaponCustomOverridesByWeapon* outCustomH1 = nullptr,
     HeldWeaponCustomOverridesByWeapon* outCustomH2 = nullptr);
 
+enum class OrcWeaponSkinPresetLoadStatus { Loaded, Missing, Unreadable };
+
 struct OrcWeaponSkinPresetLoaded {
-    uint64_t enqueueEpoch = 0;
     std::string skinKey;
     uint64_t writeTicks = 0;
-    std::vector<WeaponCfg> w1;
-    std::vector<WeaponCfg> w2;
-    std::vector<HeldWeaponPoseCfg> h1;
-    std::vector<HeldWeaponPoseCfg> h2;
-    HeldWeaponCustomOverridesByWeapon ch1;
-    HeldWeaponCustomOverridesByWeapon ch2;
+    OrcWeaponSkinPresetLoadStatus status = OrcWeaponSkinPresetLoadStatus::Unreadable;
+    OrcIniDocument doc;
 };
 
-uint64_t OrcWeaponSkinPresetGetInvalidateEpoch();
-
-void OrcWeaponSkinPresetEnqueueLoad(
-    std::string skinKeyLower,
-    std::string iniPathUtf8,
-    std::vector<WeaponCfg> baseW1,
-    std::vector<WeaponCfg> baseW2);
+void OrcWeaponSkinPresetEnqueueLoad(std::string skinKeyLower, std::string iniPath, uint64_t loadedWriteTicks);
 
 /// Снять один готовый результат (главный поток). `false` — очередь пуста.
 bool OrcWeaponSkinPresetTryPopCompleted(OrcWeaponSkinPresetLoaded& out);
@@ -45,8 +36,5 @@ bool OrcWeaponSkinPresetTryPopCompleted(OrcWeaponSkinPresetLoaded& out);
 void OrcWeaponSkinPresetInvalidateAsyncState();
 void OrcWeaponSkinPresetAsyncShutdown();
 
-/// Есть ожидающая загрузка или результат в очереди до `Drain` (анти-дубликат постановки).
-bool OrcWeaponSkinPresetLoadInFlightForKey(const std::string& skinKeyLower);
-
-/// Главный поток: переносит готовые пресеты в `g_weaponSkin*Ov*`.
+/// Главный поток: объединяет готовые INI с актуальными глобальными позами.
 void OrcWeaponSkinPresetDrainCompletedLoads();

@@ -35,6 +35,7 @@ struct RenderedWeapon {
     std::vector<RpMaterial*> pinnedMaterials;
     unsigned nextStockRetryMs = 0;
     bool drawFailed = false;
+    bool stockDrawRetried = false;
 };
 
 struct PedWeaponCache {
@@ -69,7 +70,8 @@ bool OrcHeldPrepareGunflash(RwObject* object, CPed* ped, int wt,
 RwUInt8 OrcHeldGunflashAlpha(const CPed* ped, const OrcHeldGunflash* gunflash, bool left);
 void OrcHeldDrawGunflash(OrcHeldGunflash& gunflash, RwUInt8 alpha);
 bool OrcTryResolveHeldReplacementGunflash(
-    CPed* ped, int weaponType, bool left, RwObject*& clone, const OrcHeldGunflash*& gunflash);
+    CPed* ped, int weaponType, bool left, RwObject*& clone, const OrcHeldGunflash*& gunflash,
+    const std::string** replacementKey = nullptr);
 bool OrcBuildHeldWeaponHandMatrix(CPed* ped, bool left, RwMatrix& matrix);
 bool OrcApplyHeldWeaponPoseToMatrix(RwMatrix& matrix, const HeldWeaponPoseCfg& pose);
 /// Visual weapon type for the current engine-owned held object.

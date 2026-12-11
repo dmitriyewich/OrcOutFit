@@ -212,6 +212,7 @@ ALuint OrcGetOrCreateBufferForPath(const std::string& path) {
         return 0;
     }
     g_bufferByPath.emplace(path, buf);
+    OrcLogInfo("weapon audio: OpenAL sample uploaded path=%s frames=%zu rate=%u", path.c_str(), pcm.samples.size(), pcm.sampleRate);
     return buf;
 }
 

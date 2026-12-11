@@ -12,7 +12,17 @@
     X(UiScale, "Масштаб интерфейса", "UI scale") \
     X(UiFontSize, "Размер шрифта", "Font size") \
     X(Activation, "Активация меню", "Menu activation") \
-    X(SaveSettings, "Сохранить настройки", "Save settings") \
+    X(MainIniAutosave, "Настройки сохраняются автоматически", "Settings save automatically") \
+    X(MainIniAutosavePending, "Сохраняем настройки…", "Saving settings…") \
+    X(MainIniAutosaveError, "Не удалось записать OrcOutFit.ini. Запись будет повторена.", "Could not write OrcOutFit.ini. Retrying.") \
+    X(MainIniReloadBlocked, "Сначала требуется сохранить текущие настройки OrcOutFit.ini. Запись будет повторена.", "The current OrcOutFit.ini settings must be saved before reloading. Retrying the write.") \
+    X(MainIniReadFailed, "Ошибка чтения OrcOutFit.ini. Текущие настройки всё ещё действуют.", "Could not read OrcOutFit.ini. The current settings remain active.") \
+    X(FileWriteSucceeded, "Записано в INI", "Written to INI") \
+    X(FileWriteFailed, "Не удалось записать в INI", "Could not write to INI") \
+    X(IniReloaded, "Настройки перечитаны", "Settings reloaded") \
+    X(TextureBindingDeleted, "Привязка удалена из INI", "Binding removed from INI") \
+    X(TextureBindingNeedsNick, "Укажите хотя бы один ник", "Enter at least one nickname") \
+    X(InvalidWeaponPreset, "Проверьте значения позы оружия", "Check the weapon pose values") \
     X(TabMain, "Главная", "Main") \
     X(TabWeapons, "Оружие", "Weapons") \
     X(TabWeaponRender, "Рендер оружия", "Weapon render") \
@@ -90,7 +100,7 @@
     X(UnsupportedSampNickBinding, "Неподдерживаемая сборка SA:MP - привязка по нику неактивна (режим SP).", "Unsupported SA:MP build - nick binding inactive (SP mode).") \
     X(SkinNickBinding, "Скин: привязка по нику (SA:MP)", "Skin: nick binding (SA:MP)") \
     X(SkinAlwaysSelectedForMe, "Скин: всегда использовать выбранный скин для меня", "Skin: always use selected skin for me") \
-    X(SkinAlwaysSelectedHint, "Если включено: ваш ped использует скин, выбранный во вкладке Скины (после сохранения выбора). Скин по нику все равно имеет приоритет, когда привязка по нику включена и имя совпадает. Работает даже при выключенной привязке по нику.", "If on: your ped uses the skin chosen in the Skins tab (after Save skin mode selection). Nick-bound skin still wins when nick binding is on and your name matches. Works even when nick binding is off.") \
+    X(SkinAlwaysSelectedHint, "Если включено: ваш ped использует скин, выбранный во вкладке Скины. Скин по нику все равно имеет приоритет, когда привязка по нику включена и имя совпадает. Работает даже при выключенной привязке по нику.", "If on: your ped uses the skin chosen in the Skins tab. Nick-bound skin still wins when nick binding is on and your name matches. Works even when nick binding is off.") \
     X(DebugLog, "Отладочный лог (OrcOutFit.log)", "Debug log (OrcOutFit.log)") \
     X(UiFeaturesDiagnosticsHeader, "Диагностика [Features]", "Diagnostics [Features]") \
     X(UiFeaturesDiagnosticsHint, "Действует сразу; OrcOutFit.ini пишется с задержкой (~0.45 с).", "Applies immediately; OrcOutFit.ini write is debounced (~0.45s).") \
@@ -103,7 +113,6 @@
     X(LogOff, "Выкл", "Off") \
     X(LogErrorsOnly, "Только ошибки", "Errors only") \
     X(LogInfoFull, "Информация (полный)", "Info (full)") \
-    X(SaveMainFeatures, "Сохранить главное / функции", "Save main / features") \
     X(DataPathFormat, "Объекты: %s", "Objects: %s") \
     X(WeaponsPathFormat, "Оружие: %s", "Weapons: %s") \
     X(SkinsPathFormat, "Скины: %s", "Skins: %s") \
@@ -130,9 +139,9 @@
     X(RotationZ, "Поворот Z (град)", "Rotation Z (deg)") \
     X(Scale, "Масштаб", "Scale") \
     X(ScaleXyz, "Масштаб X/Y/Z", "Scale X/Y/Z") \
-    X(SaveToGlobal, "Сохранить глобально (OrcOutFit.ini)", "Save to Global (OrcOutFit.ini)") \
+    X(SaveToGlobal, "Записать глобальные позы на теле", "Write global body poses") \
     X(PerSkinPresetDisabledForCj, "Пресет скина: отключен только для CJ в одиночной игре. Используйте SA:MP или кнопку Надеть этот скин, чтобы сменить модель.", "Per-skin preset: disabled for single-player CJ only. Use SA:MP or Wear this skin to change model.") \
-    X(SaveToSkinWeapons, "Сохранить для скина (OrcOutFit\\Weapons)", "Save to skin (OrcOutFit\\Weapons)") \
+    X(SaveToSkinWeapons, "Записать позы в пресет скина", "Write poses to skin preset") \
     X(ToggleCommandAndKeyFormat, "Меню: %s | %s", "Toggle: %s | %s") \
     X(ToggleChatFormat, "Меню (чат): %s", "Toggle (chat): %s") \
     X(ToggleKeyFormat, "Клавиша меню: %s", "Toggle key: %s") \
@@ -145,14 +154,14 @@
     X(RemoveFromList, "Удалить из списка", "Remove from list") \
     X(StandardObjectListEmpty, "Список стандартных объектов пуст.", "Standard object list is empty.") \
     X(InvalidStandardObjectModel, "ID не найден или не является объектной моделью.", "ID was not found or is not an object model.") \
-    X(SaveStandardObjectSkinSection, "Сохранить [Object.ID#N.Skin.*]", "Save [Object.ID#N.Skin.*]") \
+    X(SaveStandardObjectSkinSection, "Записать настройки объекта для скина", "Write object settings for this skin") \
     X(PedSkinDffName, "Скин ped (имя DFF)", "Ped skin (DFF name)") \
     X(Show, "Показывать", "Show") \
-    X(SaveSkinSectionToObjectIni, "Сохранить [Skin.*] в INI объекта", "Save [Skin.*] to object .ini") \
+    X(SaveSkinSectionToObjectIni, "Записать настройки скина в INI объекта", "Write skin settings to the object INI") \
     X(RescanObjectsFolder, "Пересканировать папку Objects", "Rescan Objects folder") \
     X(CustomSkinsHint, "Кастомные скины - DFF/TXD в папке Skins.", "Custom skins - DFF/TXD in Skins folder.") \
     X(StandardSkinsHint, "Стандартная замена сохраняет ID модели ped. Кнопка «Надеть этот скин» меняет ID локального игрока.", "Standard replacement keeps the ped model ID. 'Wear this skin' changes the local player model ID.") \
-    X(RandomSkinsHint, "Пулы берутся из OrcOutFit\\Skins\\Random\\<dff>\\*.dff и выбираются для ped с тем же DFF из ped.dat.", "Pools are read from OrcOutFit\\Skins\\Random\\<dff>\\*.dff and selected for peds with the same ped.dat DFF.") \
+    X(RandomSkinsHint, "Пулы берутся из OrcOutFit\\Skins\\Random\\<dff>\\*.dff. Имя папки должно совпадать с базовым DFF из списка стандартных скинов.", "Pools are read from OrcOutFit\\Skins\\Random\\<dff>\\*.dff. The folder name must match the base DFF in the standard skin list.") \
     X(EnableRandomSkins, "Включить рандомные скины", "Enable random skins") \
     X(SkinRandomIncludeVanilla, "Добавлять стандартный скин в random-пул", "Include vanilla skin in random pools") \
     X(SkinRandomIncludeVanillaHint, "При random-выборе одним вариантом может быть исходный ped без кастомного DFF.", "When random picks a skin, one outcome can be the original ped without a custom DFF.") \
@@ -178,8 +187,16 @@
     X(BindSkinToNicks, "Привязать этот скин к никам", "Bind this skin to nick(s)") \
     X(NicksCommaSeparated, "Ники (через запятую).", "Nicks (comma-separated).") \
     X(NickPlaceholder, "Nick1,Nick2", "Nick1,Nick2") \
-    X(SaveSkinIni, "Сохранить INI скина", "Save skin .ini") \
-    X(SaveSkinModeSelection, "Сохранить выбор режима скина", "Save skin mode selection") \
+    X(SaveSkinIni, "Записать привязку скина по нику", "Write skin nickname binding") \
+    X(ReloadStandardSkinBindings, "Перечитать привязки скинов", "Reload skin bindings") \
+    X(StandardSkinBindingsLoadedFormat, "Прочитано записей из StandardSkins.ini: %d", "Entries read from StandardSkins.ini: %d") \
+    X(StandardSkinBindingsMissing, "StandardSkins.ini отсутствует. Привязок нет.", "StandardSkins.ini is missing. There are no bindings.") \
+    X(StandardSkinBindingsReloadFailed, "Ошибка чтения StandardSkins.ini. Привязки сохранены в памяти.", "Could not read StandardSkins.ini. The current bindings remain active.") \
+    X(RescanRandomSkinPools, "Пересканировать рандомные пулы", "Rescan random skin pools") \
+    X(RandomSkinPoolsRescanned, "Пулы обновлены. Варианты применяются при создании педа или смене его модели.", "Pools updated. Variants are applied when a ped spawns or changes model.") \
+    X(RandomSkinPoolsRescanFailed, "Ошибка чтения папки Skins\\Random. Пулы сохранены в памяти.", "Could not read Skins\\Random. The current pools remain active.") \
+    X(CustomSkinsRescanned, "Список скинов обновлён.", "Skin list updated.") \
+    X(CustomSkinsRescanFailed, "Часть данных скинов не прочитана. Подробности в OrcOutFit.log.", "Some skin data could not be read. See OrcOutFit.log for details.") \
     X(RescanSkins, "Пересканировать скины", "Rescan skins") \
     X(WeaponReplacementHint, "Замена применяется к оружию OrcOutFit на теле и к видимому оружию в руках. По нику: Weapons\\GunsNick\\<weapon>_<nick>.dff. Случайно по типу оружия: Weapons\\Guns\\<weapon>\\*.dff. Случайно по скину: Weapons\\Guns\\<weapon>\\<skin>\\*.dff.", "Replacement applies to OrcOutFit body weapons and visible weapons in hands. By nick: Weapons\\GunsNick\\<weapon>_<nick>.dff. Random by weapon type: Weapons\\Guns\\<weapon>\\*.dff. Random by skin: Weapons\\Guns\\<weapon>\\<skin>\\*.dff.") \
     X(EnableWeaponReplacement, "Включить замену оружия", "Enable weapon replacement") \
@@ -191,6 +208,8 @@
     X(WeaponReplacementRandomIncludeVanillaHint, "При выборе random из Guns вариантом может оказаться обычная модель игры (без замены по DFF).", "When random picks from Guns, one outcome can be the stock game weapon (no DFF replacement).") \
     X(WeaponReplacementStatsFormat, "Guns: %d общий random, %d по скину. GunsNick: %d.", "Guns: %d weapon-random, %d skin-random. GunsNick: %d.") \
     X(RescanWeaponReplacement, "Пересканировать замену оружия", "Rescan weapon replacement") \
+    X(WeaponReplacementRescanned, "Список моделей оружия обновлён.", "Weapon models updated.") \
+    X(WeaponAssetRescanFailed, "Ошибка чтения Guns или GunsNick. Текущие ресурсы сохранены.", "Could not read Guns or GunsNick. The current assets remain active.") \
     X(EnableWeaponTextures, "Включить текстуры оружия", "Enable weapon textures") \
     X(WeaponTextureNickBinding, "Текстуры оружия по нику (SA:MP)", "Weapon textures by nick (SA:MP)") \
     X(WeaponTextureRandomMode, "Рандомные текстуры оружия", "Random weapon textures") \
@@ -200,6 +219,7 @@
     X(WeaponTextureStatsRemapNote, "`*_remap` в Guns/GunsNick TXD не отдельные файлы: число слотов см. только после загрузки TXD (лог lvl 2), не в этой строке.", "`*_remap` inside Guns/GunsNick TXDs are not separate indexed files — slot counts appear only after TXD load (lvl 2 log), not in this stats line.") \
     X(WeaponTextureStatsFormat, "TXD в индексе: %d; по скину (корень папки): %d; random-пулов: %d; по нику: %d.", "Indexed .txd files: %d; skin binding (weapon root): %d; random pool entries: %d; nick: %d.") \
     X(RescanWeaponTextures, "Пересканировать текстуры оружия", "Rescan weapon textures") \
+    X(WeaponTexturesRescanned, "Список текстур оружия обновлён.", "Weapon textures updated.") \
     X(EnableTextureRemaps, "Включить замену текстур (*_remap)", "Enable texture remaps (*_remap)") \
     X(UnsupportedSampTextureNickBinding, "Неподдерживаемая сборка SA:MP - привязка текстур по нику неактивна.", "Unsupported SA:MP build - texture nick binding inactive.") \
     X(TextureNickBinding, "Привязка текстур по нику (SA:MP)", "Texture nick binding (SA:MP)") \
@@ -208,7 +228,6 @@
     X(RandomModePerTexture, "По каждой текстуре", "Per texture") \
     X(RandomModeLinkedVariant, "Связанный вариант", "Linked variant") \
     X(TextureRemapHint, "Remap в стиле PedFuncs работает на стандартных ped TXD, загруженных игрой.", "PedFuncs-style remap works on standard ped TXDs loaded by the game.") \
-    X(SaveTextureSettings, "Сохранить настройки текстур", "Save texture settings") \
     X(NoLocalPedYet, "Локальный ped пока не найден.", "No local ped yet.") \
     X(LocalPedFormat, "Локальный ped: %s [%d]", "Local ped: %s [%d]") \
     X(TxdSlotFormat, "TXD слот: %d", "TXD slot: %d") \
@@ -217,7 +236,7 @@
     X(NoRemapTexturesFound, "В загруженном TXD нет текстур *_remap.", "No *_remap textures found in the loaded TXD.") \
     X(Original, "Оригинал", "Original") \
     X(NickBinding, "Привязка по нику", "Nick binding") \
-    X(SaveCurrentTextureBinding, "Сохранить привязку", "Save binding") \
+    X(SaveCurrentTextureBinding, "Записать текстуры для ников", "Write textures for nicknames") \
     X(ReloadTextureBindings, "Обновить привязки", "Reload bindings") \
     X(TextureNickBindingsCountFormat, "Привязок по никам для этого ped: %d", "Nick bindings for this ped: %d") \
     X(TextureBindingRowFormat, "#%d: %s (%d слот(ов))", "#%d: %s (%d slot(s))") \

@@ -76,6 +76,7 @@ void OrcWeaponAudioLoopsShutdown();
 void OrcWeaponAudioLoopsOnGameProcess();
 void OrcWeaponAudioLoopsStopAll();
 bool OrcWeaponAudioTryHandleMinigunEvent(const OrcWeaponAudioStemContext& ctx, CAEWeaponAudioEntity* owner, int audioEventId);
+void OrcWeaponAudioStopMinigunLoopForPed(CPed* ped);
 bool OrcWeaponAudioHasPlayableFireLoop(const OrcWeaponAudioStemContext& ctx);
 void OrcWeaponAudioHooksClearShootThrottleState();
 

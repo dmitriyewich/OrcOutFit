@@ -481,6 +481,170 @@ RwObject* OrcCloneWeaponReplacementObject(WeaponReplacementAsset& asset) {
     return nullptr;
 }
 
+enum class WeaponAssetMatch {
+    Weapon,
+    Skin,
+    Nick,
+};
+
+struct WeaponAssetScanEntry {
+    WeaponAssetMatch match;
+    std::string weapon;
+    std::string target;
+    std::string displayName;
+    std::string filePath;
+    std::string txdPath;
+    std::string stem;
+};
+
+struct WeaponAssetDirectory {
+    std::vector<std::string> folders;
+    std::vector<std::string> dffs;
+    std::vector<std::string> txds;
+};
+
+static bool IsMissingWeaponAssetDirectory(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+static bool LogWeaponAssetScanError(const std::string& path, DWORD error) {
+    OrcLogError("weapon asset rescan: Win32 error=%lu path=%s; keeping current index", error, path.c_str());
+    return false;
+}
+
+static bool ReadWeaponAssetDirectory(const std::string& path, WeaponAssetDirectory& out, bool optional) {
+    const DWORD attrs = GetFileAttributesA(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return (optional && IsMissingWeaponAssetDirectory(error)) || LogWeaponAssetScanError(path, error);
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return LogWeaponAssetScanError(path, ERROR_DIRECTORY);
+
+    WIN32_FIND_DATAA entry{};
+    const std::string mask = OrcJoinPath(path, "*");
+    HANDLE find = FindFirstFileA(mask.c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || LogWeaponAssetScanError(path, error);
+    }
+
+    do {
+        const std::string name = entry.cFileName;
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (name != "." && name != "..")
+                out.folders.push_back(name);
+        } else {
+            const std::string ext = OrcLowerExt(name);
+            if (ext == ".dff")
+                out.dffs.push_back(name);
+            else if (ext == ".txd")
+                out.txds.push_back(name);
+        }
+    } while (FindNextFileA(find, &entry));
+    const DWORD error = GetLastError();
+    FindClose(find);
+    return error == ERROR_NO_MORE_FILES || LogWeaponAssetScanError(path, error);
+}
+
+static bool SplitWeaponNickStem(const std::string& stem, const std::vector<std::string>& knownWeapons,
+    std::string& weapon, std::string& nick) {
+    for (const std::string& known : knownWeapons) {
+        if (stem.size() > known.size() + 1 && stem[known.size()] == '_' &&
+            stem.compare(0, known.size(), known) == 0) {
+            weapon = known;
+            nick = stem.substr(known.size() + 1);
+            return true;
+        }
+    }
+
+    const size_t underscore = stem.find('_');
+    if (underscore == std::string::npos || underscore == 0 || underscore + 1 >= stem.size())
+        return false;
+    weapon = stem.substr(0, underscore);
+    nick = stem.substr(underscore + 1);
+    return true;
+}
+
+static void AppendWeaponAssetDirectoryEntries(const std::string& path, const WeaponAssetDirectory& dir,
+    const std::string& displayPrefix, const std::string& weapon, const std::string& skin,
+    const std::vector<std::string>& knownWeapons, WeaponAssetMatch match, bool models,
+    std::vector<WeaponAssetScanEntry>& out) {
+    std::unordered_map<std::string, const std::string*> txdByStem;
+    if (models && !dir.dffs.empty() && dir.txds.size() > 1) {
+        txdByStem.reserve(dir.txds.size());
+        for (const std::string& txd : dir.txds)
+            txdByStem.try_emplace(OrcToLowerAscii(OrcBaseNameNoExt(txd)), &txd);
+    }
+
+    for (const std::string& file : (models ? dir.dffs : dir.txds)) {
+        const std::string stem = OrcBaseNameNoExt(file);
+        const std::string lowerStem = OrcToLowerAscii(stem);
+        WeaponAssetScanEntry entry{
+            match, weapon, match == WeaponAssetMatch::Skin ? skin : lowerStem,
+            displayPrefix + stem, OrcJoinPath(path, file), {}, lowerStem
+        };
+        if (match == WeaponAssetMatch::Nick &&
+            !SplitWeaponNickStem(lowerStem, knownWeapons, entry.weapon, entry.target))
+            continue;
+
+        if (!models)
+            entry.txdPath = std::move(entry.filePath);
+        else if (dir.txds.size() == 1)
+            entry.txdPath = OrcJoinPath(path, dir.txds.front());
+        else if (const auto txd = txdByStem.find(lowerStem); txd != txdByStem.end())
+            entry.txdPath = OrcJoinPath(path, *txd->second);
+        out.push_back(std::move(entry));
+    }
+}
+
+static bool ScanWeaponAssetEntries(bool models, std::vector<WeaponAssetScanEntry>& out) {
+    const std::vector<std::string> knownWeapons = KnownWeaponModelNamesLower();
+    const std::string gunsPath = g_gameWeaponGunsDir;
+    WeaponAssetDirectory guns;
+    if (!ReadWeaponAssetDirectory(gunsPath, guns, true))
+        return false;
+
+    for (const std::string& weaponFolder : guns.folders) {
+        const std::string weapon = OrcToLowerAscii(weaponFolder);
+        const std::string weaponPath = OrcJoinPath(gunsPath, weaponFolder);
+        WeaponAssetDirectory weaponDir;
+        if (!ReadWeaponAssetDirectory(weaponPath, weaponDir, false))
+            return false;
+        AppendWeaponAssetDirectoryEntries(weaponPath, weaponDir, weaponFolder + "/", weapon, {},
+            knownWeapons, WeaponAssetMatch::Weapon, models, out);
+
+        for (const std::string& skinFolder : weaponDir.folders) {
+            const std::string skinPath = OrcJoinPath(weaponPath, skinFolder);
+            WeaponAssetDirectory skinDir;
+            if (!ReadWeaponAssetDirectory(skinPath, skinDir, false))
+                return false;
+            AppendWeaponAssetDirectoryEntries(skinPath, skinDir, weaponFolder + "/" + skinFolder + "/",
+                weapon, OrcToLowerAscii(skinFolder), knownWeapons, WeaponAssetMatch::Skin, models, out);
+        }
+    }
+
+    const std::string nickPath = g_gameWeaponGunsNickDir;
+    WeaponAssetDirectory nickDir;
+    if (!ReadWeaponAssetDirectory(nickPath, nickDir, true))
+        return false;
+    AppendWeaponAssetDirectoryEntries(nickPath, nickDir, {}, {}, {}, knownWeapons,
+        WeaponAssetMatch::Nick, models, out);
+    return true;
+}
+
+static std::string MakeWeaponAssetKey(const WeaponAssetScanEntry& entry, bool models) {
+    switch (entry.match) {
+    case WeaponAssetMatch::Nick:
+        return "nick:" + entry.weapon + ":" + entry.target;
+    case WeaponAssetMatch::Skin:
+        return "skinrandom:" + entry.weapon + ":" + entry.target + ":" + entry.stem;
+    case WeaponAssetMatch::Weapon:
+        return (models ? "wprand:" : "skin:") + entry.weapon + ":" + entry.target;
+    }
+    return {};
+}
+
 static void AddWeaponReplacementAsset(const std::string& key,
                                       const std::string& weaponLower,
                                       const std::string& matchLower,
@@ -512,133 +676,22 @@ static void AddWeaponReplacementAsset(const std::string& key,
         (*randomByWeaponMap)[weaponLower].push_back(index);
 }
 
-void DiscoverWeaponReplacements(bool rerollStickyChoices) {
-    const auto stickyChoices = SnapshotWeaponReplacementStickyChoices();
+bool DiscoverWeaponReplacements(bool rerollStickyChoices) {
+    std::vector<WeaponAssetScanEntry> entries;
+    if (!ScanWeaponAssetEntries(true, entries))
+        return false;
+
+    auto stickyChoices = SnapshotWeaponReplacementStickyChoices();
     OrcInvalidateHeldWeaponDrawPreparation();
     OrcClearAllWeaponReplacementInstances();
     DestroyWeaponReplacementAssets();
-
-    const std::string gunsDir = g_gameWeaponGunsDir;
-    DWORD gunsAttr = GetFileAttributesA(gunsDir.c_str());
-    if (gunsAttr != INVALID_FILE_ATTRIBUTES && (gunsAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-        std::string weaponMask = OrcJoinPath(gunsDir, "*");
-        WIN32_FIND_DATAA weaponData{};
-        HANDLE hw = FindFirstFileA(weaponMask.c_str(), &weaponData);
-        if (hw != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(weaponData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                const std::string weaponFolder = weaponData.cFileName;
-                if (weaponFolder == "." || weaponFolder == "..") continue;
-                const std::string weaponLower = OrcToLowerAscii(weaponFolder);
-                const std::string weaponDir = OrcJoinPath(gunsDir, weaponFolder);
-
-                std::string fileMask = OrcJoinPath(weaponDir, "*.*");
-                WIN32_FIND_DATAA fileData{};
-                HANDLE hf = FindFirstFileA(fileMask.c_str(), &fileData);
-                if (hf != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (fileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                        const std::string fname = fileData.cFileName;
-                        if (OrcLowerExt(fname) != ".dff") continue;
-                        const std::string base = OrcBaseNameNoExt(fname);
-                        const std::string baseLower = OrcToLowerAscii(base);
-                        AddWeaponReplacementAsset(
-                            "wprand:" + weaponLower + ":" + baseLower,
-                            weaponLower,
-                            baseLower,
-                            weaponFolder + "/" + base,
-                            OrcJoinPath(weaponDir, fname),
-                            OrcFindBestTxdPath(weaponDir, base),
-                            nullptr,
-                            nullptr,
-                            &g_weaponReplacementRandomByWeapon);
-                    } while (FindNextFileA(hf, &fileData));
-                    FindClose(hf);
-                }
-
-                std::string skinDirMask = OrcJoinPath(weaponDir, "*");
-                WIN32_FIND_DATAA skinDirData{};
-                HANDLE hs = FindFirstFileA(skinDirMask.c_str(), &skinDirData);
-                if (hs != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (!(skinDirData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                        const std::string skinFolder = skinDirData.cFileName;
-                        if (skinFolder == "." || skinFolder == "..") continue;
-                        const std::string skinLower = OrcToLowerAscii(skinFolder);
-                        const std::string skinDir = OrcJoinPath(weaponDir, skinFolder);
-                        std::string variantMask = OrcJoinPath(skinDir, "*.*");
-                        WIN32_FIND_DATAA variantData{};
-                        HANDLE hv = FindFirstFileA(variantMask.c_str(), &variantData);
-                        if (hv == INVALID_HANDLE_VALUE) continue;
-                        do {
-                            if (variantData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                            const std::string fname = variantData.cFileName;
-                            if (OrcLowerExt(fname) != ".dff") continue;
-                            const std::string base = OrcBaseNameNoExt(fname);
-                            AddWeaponReplacementAsset(
-                                "skinrandom:" + weaponLower + ":" + skinLower + ":" + OrcToLowerAscii(base),
-                                weaponLower,
-                                skinLower,
-                                weaponFolder + "/" + skinFolder + "/" + base,
-                                OrcJoinPath(skinDir, fname),
-                                OrcFindBestTxdPath(skinDir, base),
-                                nullptr,
-                                &g_weaponReplacementRandomBySkin,
-                                nullptr);
-                        } while (FindNextFileA(hv, &variantData));
-                        FindClose(hv);
-                    } while (FindNextFileA(hs, &skinDirData));
-                    FindClose(hs);
-                }
-            } while (FindNextFileA(hw, &weaponData));
-            FindClose(hw);
-        }
-    }
-
-    const std::vector<std::string> knownWeapons = KnownWeaponModelNamesLower();
-    const std::string nickDir = g_gameWeaponGunsNickDir;
-    DWORD nickAttr = GetFileAttributesA(nickDir.c_str());
-    if (nickAttr != INVALID_FILE_ATTRIBUTES && (nickAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-        std::string nickMask = OrcJoinPath(nickDir, "*.*");
-        WIN32_FIND_DATAA nickData{};
-        HANDLE hn = FindFirstFileA(nickMask.c_str(), &nickData);
-        if (hn != INVALID_HANDLE_VALUE) {
-            do {
-                if (nickData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                const std::string fname = nickData.cFileName;
-                if (OrcLowerExt(fname) != ".dff") continue;
-                const std::string base = OrcBaseNameNoExt(fname);
-                const std::string baseLower = OrcToLowerAscii(base);
-                std::string weaponLower;
-                std::string nickLower;
-                for (const std::string& known : knownWeapons) {
-                    const std::string prefix = known + "_";
-                    if (baseLower.rfind(prefix, 0) == 0 && baseLower.size() > prefix.size()) {
-                        weaponLower = known;
-                        nickLower = baseLower.substr(prefix.size());
-                        break;
-                    }
-                }
-                if (weaponLower.empty()) {
-                    const size_t underscore = baseLower.find('_');
-                    if (underscore == std::string::npos || underscore == 0 || underscore + 1 >= baseLower.size())
-                        continue;
-                    weaponLower = baseLower.substr(0, underscore);
-                    nickLower = baseLower.substr(underscore + 1);
-                }
-                AddWeaponReplacementAsset(
-                    "nick:" + weaponLower + ":" + nickLower,
-                    weaponLower,
-                    nickLower,
-                    base,
-                    OrcJoinPath(nickDir, fname),
-                    OrcFindBestTxdPath(nickDir, base),
-                    &g_weaponReplacementByNick,
-                    nullptr,
-                    nullptr);
-            } while (FindNextFileA(hn, &nickData));
-            FindClose(hn);
-        }
+    g_weaponReplacementAssets.reserve(entries.size());
+    for (const auto& entry : entries) {
+        const std::string key = MakeWeaponAssetKey(entry, true);
+        AddWeaponReplacementAsset(key, entry.weapon, entry.target, entry.displayName, entry.filePath, entry.txdPath,
+            entry.match == WeaponAssetMatch::Nick ? &g_weaponReplacementByNick : nullptr,
+            entry.match == WeaponAssetMatch::Skin ? &g_weaponReplacementRandomBySkin : nullptr,
+            entry.match == WeaponAssetMatch::Weapon ? &g_weaponReplacementRandomByWeapon : nullptr);
     }
 
     SortWeaponReplacementRandomPools();
@@ -651,7 +704,7 @@ void DiscoverWeaponReplacements(bool rerollStickyChoices) {
         g_weaponReplacementStats.randomSkinWeapons += (int)kv.second.size();
     g_weaponReplacementStats.nickWeapons = (int)g_weaponReplacementByNick.size();
     if (rerollStickyChoices)
-        g_weaponReplacementRerollAvoidChoiceByPed = stickyChoices;
+        g_weaponReplacementRerollAvoidChoiceByPed = std::move(stickyChoices);
     else {
         g_weaponReplacementRerollAvoidChoiceByPed.clear();
         RestoreWeaponReplacementStickyChoices(stickyChoices);
@@ -662,6 +715,7 @@ void DiscoverWeaponReplacements(bool rerollStickyChoices) {
         g_weaponReplacementStats.nickWeapons,
         rerollStickyChoices ? 1 : 0);
     OrcWeaponAudioInvalidateCaches();
+    return true;
 }
 
 WeaponReplacementStats OrcGetWeaponReplacementStats() {
@@ -1030,10 +1084,10 @@ static void AddWeaponTextureAsset(const std::string& key,
         (*randomMap)[mapKey].push_back(index);
 }
 
-static std::string WeaponTextureChoiceSortKey(int choice) {
+static std::string_view WeaponTextureChoiceSortKey(int choice) {
     if (choice < 0 || choice >= (int)g_weaponTextureAssets.size())
         return "~";
-    return OrcToLowerAscii(g_weaponTextureAssets[(size_t)choice].key);
+    return g_weaponTextureAssets[(size_t)choice].key;
 }
 
 static void SortWeaponTextureRandomPools() {
@@ -1046,125 +1100,24 @@ static void SortWeaponTextureRandomPools() {
     }
 }
 
-void DiscoverWeaponTextures() {
+bool DiscoverWeaponTextures() {
+    std::vector<WeaponAssetScanEntry> entries;
+    if (!ScanWeaponAssetEntries(false, entries))
+        return false;
+
     OrcInvalidateHeldWeaponDrawPreparation();
     ClearWeaponStockRemapRuntime();
     DestroyWeaponTextureAssets();
-    const std::string gunsDir = g_gameWeaponGunsDir;
-    const DWORD gunsAttr = GetFileAttributesA(gunsDir.c_str());
-    const bool gunsOk = gunsAttr != INVALID_FILE_ATTRIBUTES && (gunsAttr & FILE_ATTRIBUTE_DIRECTORY);
-
-    std::string weaponMask = OrcJoinPath(gunsDir, "*");
-    WIN32_FIND_DATAA weaponData{};
-    HANDLE hw = gunsOk ? FindFirstFileA(weaponMask.c_str(), &weaponData) : INVALID_HANDLE_VALUE;
-    if (hw != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(weaponData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-            const std::string weaponFolder = weaponData.cFileName;
-            if (weaponFolder == "." || weaponFolder == "..") continue;
-            const std::string weaponLower = OrcToLowerAscii(weaponFolder);
-            const std::string weaponDir = OrcJoinPath(gunsDir, weaponFolder);
-
-            std::string fileMask = OrcJoinPath(weaponDir, "*.*");
-            WIN32_FIND_DATAA fileData{};
-            HANDLE hf = FindFirstFileA(fileMask.c_str(), &fileData);
-            if (hf != INVALID_HANDLE_VALUE) {
-                do {
-                    if (fileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                    const std::string fname = fileData.cFileName;
-                    if (OrcLowerExt(fname) != ".txd") continue;
-                    const std::string base = OrcBaseNameNoExt(fname);
-                    const std::string skinLower = OrcToLowerAscii(base);
-                    AddWeaponTextureAsset(
-                        "skin:" + weaponLower + ":" + skinLower,
-                        weaponLower,
-                        skinLower,
-                        weaponFolder + "/" + base,
-                        OrcJoinPath(weaponDir, fname),
-                        &g_weaponTextureBySkin,
-                        nullptr);
-                } while (FindNextFileA(hf, &fileData));
-                FindClose(hf);
-            }
-
-            std::string skinDirMask = OrcJoinPath(weaponDir, "*");
-            WIN32_FIND_DATAA skinDirData{};
-            HANDLE hs = FindFirstFileA(skinDirMask.c_str(), &skinDirData);
-            if (hs != INVALID_HANDLE_VALUE) {
-                do {
-                    if (!(skinDirData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                    const std::string skinFolder = skinDirData.cFileName;
-                    if (skinFolder == "." || skinFolder == "..") continue;
-                    const std::string skinLower = OrcToLowerAscii(skinFolder);
-                    const std::string skinDir = OrcJoinPath(weaponDir, skinFolder);
-                    std::string variantMask = OrcJoinPath(skinDir, "*.*");
-                    WIN32_FIND_DATAA variantData{};
-                    HANDLE hv = FindFirstFileA(variantMask.c_str(), &variantData);
-                    if (hv == INVALID_HANDLE_VALUE) continue;
-                    do {
-                        if (variantData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                        const std::string fname = variantData.cFileName;
-                        if (OrcLowerExt(fname) != ".txd") continue;
-                        const std::string base = OrcBaseNameNoExt(fname);
-                        AddWeaponTextureAsset(
-                            "skinrandom:" + weaponLower + ":" + skinLower + ":" + OrcToLowerAscii(base),
-                            weaponLower,
-                            skinLower,
-                            weaponFolder + "/" + skinFolder + "/" + base,
-                            OrcJoinPath(skinDir, fname),
-                            nullptr,
-                            &g_weaponTextureRandomBySkin);
-                    } while (FindNextFileA(hv, &variantData));
-                    FindClose(hv);
-                } while (FindNextFileA(hs, &skinDirData));
-                FindClose(hs);
-            }
-        } while (FindNextFileA(hw, &weaponData));
-        FindClose(hw);
-    }
-
-    const std::vector<std::string> knownWeapons = KnownWeaponModelNamesLower();
-    const std::string nickDir = g_gameWeaponGunsNickDir;
-    DWORD nickAttr = GetFileAttributesA(nickDir.c_str());
-    if (nickAttr != INVALID_FILE_ATTRIBUTES && (nickAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-        std::string nickMask = OrcJoinPath(nickDir, "*.*");
-        WIN32_FIND_DATAA nickData{};
-        HANDLE hn = FindFirstFileA(nickMask.c_str(), &nickData);
-        if (hn != INVALID_HANDLE_VALUE) {
-            do {
-                if (nickData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                const std::string fname = nickData.cFileName;
-                if (OrcLowerExt(fname) != ".txd") continue;
-                const std::string base = OrcBaseNameNoExt(fname);
-                const std::string baseLower = OrcToLowerAscii(base);
-                std::string weaponLower;
-                std::string nickLower;
-                for (const std::string& known : knownWeapons) {
-                    const std::string prefix = known + "_";
-                    if (baseLower.rfind(prefix, 0) == 0 && baseLower.size() > prefix.size()) {
-                        weaponLower = known;
-                        nickLower = baseLower.substr(prefix.size());
-                        break;
-                    }
-                }
-                if (weaponLower.empty()) {
-                    const size_t underscore = baseLower.find('_');
-                    if (underscore == std::string::npos || underscore == 0 || underscore + 1 >= baseLower.size())
-                        continue;
-                    weaponLower = baseLower.substr(0, underscore);
-                    nickLower = baseLower.substr(underscore + 1);
-                }
-                AddWeaponTextureAsset(
-                    "nick:" + weaponLower + ":" + nickLower,
-                    weaponLower,
-                    nickLower,
-                    base,
-                    OrcJoinPath(nickDir, fname),
-                    &g_weaponTextureByNick,
-                    nullptr);
-            } while (FindNextFileA(hn, &nickData));
-            FindClose(hn);
-        }
+    g_weaponTextureAssets.reserve(entries.size());
+    for (const auto& entry : entries) {
+        std::unordered_map<std::string, int>* direct = nullptr;
+        if (entry.match == WeaponAssetMatch::Nick)
+            direct = &g_weaponTextureByNick;
+        else if (entry.match == WeaponAssetMatch::Weapon)
+            direct = &g_weaponTextureBySkin;
+        AddWeaponTextureAsset(MakeWeaponAssetKey(entry, false), entry.weapon, entry.target,
+            entry.displayName, entry.txdPath, direct,
+            entry.match == WeaponAssetMatch::Skin ? &g_weaponTextureRandomBySkin : nullptr);
     }
 
     SortWeaponTextureRandomPools();
@@ -1180,6 +1133,7 @@ void DiscoverWeaponTextures() {
         g_weaponTextureStats.uniqueSkinTextures,
         g_weaponTextureStats.randomSkinTextures,
         g_weaponTextureStats.nickTextures);
+    return true;
 }
 
 WeaponTextureStats OrcGetWeaponTextureStats() {
@@ -1811,16 +1765,12 @@ bool OrcPinWeaponReplacementChoiceForPed(CPed* ped, int wt, const std::string& r
 void OrcCollectWeaponReplacementVariantKeys(int wt, std::vector<std::string>& outKeys) {
     outKeys.clear();
     const auto& weaponNames = WeaponLookupNamesLower(wt);
-    if (weaponNames.empty())
-        return;
-    outKeys.reserve(g_weaponReplacementAssets.size());
     for (const std::string& weaponName : weaponNames) {
-        const std::string pref = std::string("wprand:") + weaponName + ":";
-        for (const WeaponReplacementAsset& asset : g_weaponReplacementAssets) {
-            if (asset.key.rfind(pref, 0) != 0)
-                continue;
-            outKeys.push_back(asset.key);
-        }
+        const auto pool = g_weaponReplacementRandomByWeapon.find(weaponName);
+        if (pool == g_weaponReplacementRandomByWeapon.end())
+            continue;
+        for (int assetIndex : pool->second)
+            outKeys.push_back(g_weaponReplacementAssets[(size_t)assetIndex].key);
     }
     std::sort(outKeys.begin(), outKeys.end());
     outKeys.erase(std::unique(outKeys.begin(), outKeys.end()), outKeys.end());

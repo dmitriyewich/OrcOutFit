@@ -216,8 +216,8 @@ void InvalidateObjectSkinParamCache() {
     OrcUiMarkObjectEditorsStale();
 }
 
-void SaveObjectSkinParamsToIni(const char* iniPath, const char* skinDffName, const CustomObjectSkinParams& p) {
-    if (!iniPath || !iniPath[0] || !skinDffName || !skinDffName[0]) return;
+bool SaveObjectSkinParamsToIni(const char* iniPath, const char* skinDffName, const CustomObjectSkinParams& p) {
+    if (!iniPath || !iniPath[0] || !skinDffName || !skinDffName[0]) return false;
     const std::string sec = ObjectSkinIniSection(skinDffName);
     std::vector<OrcIniValue> values;
     AddIniInt(values, sec.c_str(), "Enabled", p.enabled ? 1 : 0);
@@ -237,9 +237,13 @@ void SaveObjectSkinParamsToIni(const char* iniPath, const char* skinDffName, con
     AddIniValue(values, sec.c_str(), "Weapons", wcsv);
     AddIniValue(values, sec.c_str(), "WeaponsMode", p.weaponRequireAll ? "all" : "any");
     AddIniInt(values, sec.c_str(), "HideWeapons", p.hideSelectedWeapons ? 1 : 0);
-    if (!OrcIniWriteValues(iniPath, "; OrcOutFit custom object config.\n\n", values))
+    if (!OrcIniWriteValues(iniPath, "; OrcOutFit custom object config.\n\n", values)) {
         OrcLogError("SaveObjectSkinParamsToIni: cannot write %s", iniPath);
-    InvalidateObjectSkinParamCache();
+        return false;
+    }
+    OrcIniCacheInvalidatePath(iniPath);
+    g_objectSkinParamCache.erase(OrcToLowerAscii(iniPath) + "\x1e" + OrcToLowerAscii(skinDffName));
+    return true;
 }
 
 static bool ResolveObjectSkinParamsCached(const std::string& iniPath, const std::string& skinDff, CustomObjectSkinParams& out) {
@@ -369,21 +373,25 @@ static CBaseModelInfo* GetExistingStandardObjectModelInfo(int modelId) {
     return nullptr;
 }
 
-bool IsValidStandardObjectModel(int modelId) {
+static bool IsValidStandardObjectModel(int modelId) {
     return GetExistingStandardObjectModelInfo(modelId) != nullptr;
 }
 
-void SaveStandardObjectListToIni() {
+static bool SaveStandardObjectListToIni(const std::vector<StandardObjectSlotCfg>& objects) {
     const std::string path = StandardObjectsIniPath();
     std::string entries;
-    for (const auto& o : g_standardObjects) {
+    for (const auto& o : objects) {
         if (!entries.empty()) entries += ",";
         entries += StandardObjectSlotKey(o.modelId, o.slot);
     }
     std::vector<OrcIniValue> values;
     AddIniValue(values, "Objects", "Entries", entries.c_str());
-    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game object config.\n\n", values))
+    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game object config.\n\n", values)) {
         OrcLogError("SaveStandardObjectListToIni: cannot write %s", path.c_str());
+        return false;
+    }
+    OrcIniCacheInvalidatePath(path.c_str());
+    return true;
 }
 
 void LoadStandardObjectsFromIni() {
@@ -411,29 +419,35 @@ void LoadStandardObjectsFromIni() {
     OrcLogInfo("LoadStandardObjectsFromIni: %zu entries from %s", g_standardObjects.size(), path.c_str());
 }
 
-bool AddStandardObjectSlot(int modelId) {
+StandardObjectAddResult AddStandardObjectSlot(int modelId) {
     if (!IsValidStandardObjectModel(modelId))
-        return false;
+        return StandardObjectAddResult::InvalidModel;
     int nextSlot = 1;
     for (const auto& o : g_standardObjects) {
         if (o.modelId == modelId && o.slot >= nextSlot)
             nextSlot = o.slot + 1;
     }
-    StandardObjectSlotCfg cfg;
-    cfg.modelId = modelId;
-    cfg.slot = nextSlot;
-    g_standardObjects.push_back(cfg);
-    SaveStandardObjectListToIni();
-    return true;
+    auto objects = g_standardObjects;
+    objects.push_back({modelId, nextSlot});
+    if (!SaveStandardObjectListToIni(objects))
+        return StandardObjectAddResult::WriteFailed;
+    g_standardObjects.swap(objects);
+    OrcLogInfo("UI: added standard object %d#%d", modelId, nextSlot);
+    return StandardObjectAddResult::Success;
 }
 
-void RemoveStandardObjectSlot(size_t index) {
-    if (index >= g_standardObjects.size()) return;
-    const int modelId = g_standardObjects[index].modelId;
-    const int slot = g_standardObjects[index].slot;
-    g_standardObjects.erase(g_standardObjects.begin() + static_cast<long>(index));
-    DestroyStandardObjectInstancesForSlot(modelId, slot);
-    SaveStandardObjectListToIni();
+bool RemoveStandardObjectSlot(size_t index) {
+    if (index >= g_standardObjects.size())
+        return false;
+    const auto removed = g_standardObjects[index];
+    auto objects = g_standardObjects;
+    objects.erase(objects.begin() + static_cast<std::ptrdiff_t>(index));
+    if (!SaveStandardObjectListToIni(objects))
+        return false;
+    g_standardObjects.swap(objects);
+    DestroyStandardObjectInstancesForSlot(removed.modelId, removed.slot);
+    OrcLogInfo("UI: removed standard object %d#%d", removed.modelId, removed.slot);
+    return true;
 }
 
 static bool StandardObjectSkinIniSectionExists(int modelId, int slot, const char* skinDffName) {
@@ -539,9 +553,9 @@ static bool ResolveStandardObjectSkinParamsForPed(int modelId, int slot, CPed* p
     return false;
 }
 
-void SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDffName, const CustomObjectSkinParams& p) {
-    if (modelId < 0 || slot <= 0 || !skinDffName || !skinDffName[0]) return;
-    if (!IsValidStandardObjectModel(modelId)) return;
+bool SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDffName, const CustomObjectSkinParams& p) {
+    if (modelId < 0 || slot <= 0 || !skinDffName || !skinDffName[0]) return false;
+    if (!IsValidStandardObjectModel(modelId)) return false;
     const std::string path = StandardObjectsIniPath();
     const std::string sec = StandardObjectSkinIniSection(modelId, slot, skinDffName);
     std::vector<OrcIniValue> values;
@@ -562,9 +576,13 @@ void SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDf
     AddIniValue(values, sec.c_str(), "Weapons", wcsv);
     AddIniValue(values, sec.c_str(), "WeaponsMode", p.weaponRequireAll ? "all" : "any");
     AddIniInt(values, sec.c_str(), "HideWeapons", p.hideSelectedWeapons ? 1 : 0);
-    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game object config.\n\n", values))
+    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game object config.\n\n", values)) {
         OrcLogError("SaveStandardObjectSkinParamsToIni: cannot write %s", path.c_str());
-    InvalidateStandardObjectSkinParamCache();
+        return false;
+    }
+    OrcIniCacheInvalidatePath(path.c_str());
+    g_standardObjectSkinParamCache.erase(StandardObjectSlotKey(modelId, slot) + "\x1e" + OrcToLowerAscii(skinDffName));
+    return true;
 }
 
 static void DestroyCustomObjectInstance(CustomObjectCfg& o) {
@@ -947,11 +965,6 @@ static void RenderStandardObject(CPed* ped, const StandardObjectSlotCfg& cfg, co
         OrcPrepAtomicCB(atomic, nullptr);
         atomic->renderCallBack(atomic);
     }
-}
-
-bool OrcIsValidStandardPedModelForLocalApply(int modelId) {
-    CBaseModelInfo* mi = GetExistingStandardModelInfo(modelId);
-    return mi != nullptr && mi->GetModelType() == MODEL_INFO_PED;
 }
 
 void OrcObjectsBeginFrame() {

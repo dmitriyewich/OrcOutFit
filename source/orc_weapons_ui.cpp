@@ -8,6 +8,7 @@
 #include "orc_weapon_assets.h"
 #include "orc_weapon_audio.h"
 #include "orc_weapon_runtime.h"
+#include "orc_weapon_metadata_cache.h"
 
 #include "samp_bridge.h"
 
@@ -22,6 +23,7 @@
 #include "CPlayerPed.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -161,30 +163,145 @@ static void TryInitWeaponSkinListToLocalPed() {
     }
 }
 
+static bool ValidateHeldCfg(const HeldWeaponPoseCfg& h) {
+    auto Fin = [](float v) { return std::isfinite(v) != 0; };
+    if (!Fin(h.x) || !Fin(h.y) || !Fin(h.z) || !Fin(h.rx) || !Fin(h.ry) || !Fin(h.rz) || !Fin(h.scale)) return false;
+    if (h.scale <= 0.0f || h.scale > 1000.0f) return false;
+    if (std::fabs(h.x) > 100.0f || std::fabs(h.y) > 100.0f || std::fabs(h.z) > 100.0f) return false;
+    if (std::fabs(h.rx) > 1000.0f || std::fabs(h.ry) > 1000.0f || std::fabs(h.rz) > 1000.0f) return false;
+    return true;
+}
+
+static bool CanSaveHeldEditorPoses() {
+    for (const auto* poses : {&g_uiHeld1, &g_uiHeld2}) {
+        if (!std::all_of(poses->begin(), poses->end(), ValidateHeldCfg))
+            return false;
+    }
+    for (const auto* byWeapon : {&g_uiHeldCustom1, &g_uiHeldCustom2}) {
+        for (const auto& variants : *byWeapon) {
+            for (const auto& entry : variants) {
+                if (!ValidateHeldCfg(entry.second))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool IsDualCapable(int wt) {
+    if (!OrcWeaponTypeCanUseVanillaInfoContract(wt, WEAPONTYPE_PARACHUTE))
+        return false;
+    const auto type = static_cast<eWeaponType>(wt);
+    const auto* pro = CWeaponInfo::GetWeaponInfo(type, WEAPSKILL_PRO);
+    if (pro && pro->m_nFlags.bTwinPistol)
+        return true;
+    const auto* standard = CWeaponInfo::GetWeaponInfo(type, WEAPSKILL_STD);
+    return standard && standard->m_nFlags.bTwinPistol;
+}
+
+static void DrawWeaponPicker(const char* rowId, const char* numberId) {
+    const auto labelWeapon = [](char (&label)[128], int wt, bool secondary) {
+        const auto& models = secondary ? g_weaponModelId2 : g_weaponModelId;
+        const char* name = wt >= 0 && wt < (int)g_cfg.size() ? g_cfg[wt].name : nullptr;
+        const int model = wt >= 0 && wt < (int)models.size() ? models[wt] : 0;
+        _snprintf_s(label, _TRUNCATE, "%s%s [%d][%d]", name ? name : WT(OrcTextId::Weapon),
+            secondary ? " 2" : "", wt, model);
+    };
+    char preview[128];
+    labelWeapon(preview, g_uiWeaponIdx, g_uiWeaponSecondary);
+    if (OrcUiBeginControlRow(rowId, WT(OrcTextId::Weapon))) {
+        if (ImGui::BeginCombo("##value", preview)) {
+            std::array<bool, 256> localHas{};
+            if (const CPlayerPed* ped = FindPlayerPed(0)) {
+                for (size_t slot = 0; slot < std::size(ped->m_aWeapons); ++slot) {
+                    const auto& weapon = ped->m_aWeapons[slot];
+                    const auto wt = static_cast<size_t>(weapon.m_eWeaponType);
+                    if (wt < localHas.size() && ((slot < 2 || slot > 9) || weapon.m_nAmmoTotal > 0))
+                        localHas[wt] = true;
+                }
+            }
+            const auto select = [&](int wt, bool secondary) {
+                char label[128];
+                labelWeapon(label, wt, secondary);
+                if (ImGui::Selectable(label, wt == g_uiWeaponIdx && secondary == g_uiWeaponSecondary)) {
+                    g_uiWeaponIdx = wt;
+                    g_uiWeaponSecondary = secondary;
+                }
+                if (localHas[wt]) {
+                    const ImVec2 min = ImGui::GetItemRectMin();
+                    const ImVec2 max = ImGui::GetItemRectMax();
+                    ImGui::GetWindowDrawList()->AddRectFilled(min, ImVec2(min.x + OrcUiScaled(3.0f), max.y),
+                        IM_COL32(60, 200, 120, 160), 0.0f);
+                }
+            };
+            for (int wt : g_availableWeaponTypes) {
+                select(wt, false);
+                if (g_considerWeaponSkills && IsDualCapable(wt))
+                    select(wt, true);
+            }
+            ImGui::EndCombo();
+        }
+        OrcUiEndControlRow();
+    }
+
+    int wt = g_uiWeaponIdx;
+    if (OrcUiInputInt(numberId, WT(OrcTextId::WeaponSlotId), &wt, 1, 1) &&
+        std::binary_search(g_availableWeaponTypes.begin(), g_availableWeaponTypes.end(), wt)) {
+        g_uiWeaponIdx = wt;
+        g_uiWeaponSecondary = false;
+    }
+}
+
+static void DrawSaveSkinPresetButton(const std::string& dff) {
+    static OrcUiWriteFeedback feedback;
+    if (OrcUiButtonFullWidth(WT(OrcTextId::SaveToSkinWeapons))) {
+        if (!CanSaveHeldEditorPoses()) {
+            feedback.Report(OrcTextId::InvalidWeaponPreset);
+        } else {
+            char path[MAX_PATH];
+            const bool pathFits = _snprintf_s(path, _TRUNCATE, "%s\\%s.ini", g_gameWeaponsDir, dff.c_str()) >= 0;
+            const bool written = pathFits && SaveAllWeaponsToIniFile(path, g_uiWeapon1, g_uiWeapon2, &g_uiHeld1,
+                &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
+            if (written)
+                InvalidatePerSkinWeaponCache();
+            feedback.Report(written);
+        }
+    }
+    feedback.Draw();
+}
+
 void OrcWeaponsUiDrawWeaponsTab() {
     if (!g_uiWeaponBuffersReady) {
-        if (s_weaponUiPrewarmFramesLeft > 0) {
-            ImGui::TextDisabled("%s", WT(OrcTextId::WeaponsPresetLoading));
+        if (g_enabled && s_weaponUiPrewarmFramesLeft > 0) {
+            OrcUiTextDisabledWrapped(WT(OrcTextId::WeaponsPresetLoading));
             return;
         }
         TryInitWeaponSkinListToLocalPed();
         SyncWeaponUiBuffersFromSkinPick();
     }
 
+    static OrcUiWriteFeedback reloadFeedback;
     if (OrcUiButtonFullWidth(WT(OrcTextId::ReloadIni))) {
-        LoadConfig();
-        DiscoverCustomObjectsAndEnsureIni();
-        LoadStandardObjectsFromIni();
-        DiscoverCustomSkins();
-        LoadStandardSkinsFromIni();
-        SyncWeaponUiBuffersFromSkinPick();
+        const auto result = LoadConfig();
+        if (result == OrcMainIniLoadResult::Loaded) {
+            DiscoverCustomObjectsAndEnsureIni();
+            LoadStandardObjectsFromIni();
+            DiscoverCustomSkins();
+            LoadStandardSkinsFromIni();
+            SyncWeaponUiBuffersFromSkinPick();
+            reloadFeedback.Report(OrcTextId::IniReloaded);
+        } else {
+            reloadFeedback.Report(result == OrcMainIniLoadResult::SaveBlocked
+                ? OrcTextId::MainIniReloadBlocked : OrcTextId::MainIniReadFailed);
+        }
     }
+    reloadFeedback.Draw();
 
     ImGui::Separator();
     std::vector<std::pair<std::string, int>> pedSkins;
     OrcCollectPedSkins(pedSkins);
     if (pedSkins.empty()) {
-        ImGui::TextDisabled("%s", WT(OrcTextId::NoPedModelsInCacheReconnect));
+        OrcUiTextDisabledWrapped(WT(OrcTextId::NoPedModelsInCacheReconnect));
     } else {
         if (g_uiWeaponSkinListIdx < 0 || g_uiWeaponSkinListIdx >= (int)pedSkins.size())
             g_uiWeaponSkinListIdx = 0;
@@ -196,29 +313,11 @@ void OrcWeaponsUiDrawWeaponsTab() {
         g_uiWeaponSkinListIdx >= 0 &&
         g_uiWeaponSkinListIdx < (int)pedSkins.size();
 
-    g_livePreviewWeaponsActive = false;
-    g_livePreviewWeaponSkinDff.clear();
-    g_livePreviewWeapon1.clear();
-    g_livePreviewWeapon2.clear();
-    g_livePreviewHeldActive = false;
-    g_livePreviewHeldSkinDff.clear();
-    g_livePreviewHeld1.clear();
-    g_livePreviewHeld2.clear();
-    g_livePreviewHeldUseSecondary = false;
-    g_livePreviewHeldCustomForceActive = false;
-    g_livePreviewHeldCustomWeaponType = 0;
-    g_livePreviewHeldBaseForceVanilla = false;
-    g_livePreviewHeldBaseWeaponType = 0;
-    if (skinRowOk) {
-        g_livePreviewWeaponsActive = true;
-        g_livePreviewWeaponSkinDff = pedSkins[(size_t)g_uiWeaponSkinListIdx].first;
-        g_livePreviewWeapon1 = g_uiWeapon1;
-        g_livePreviewWeapon2 = g_uiWeapon2;
-    }
-
+    bool weaponRenderTabActiveThisFrame = false;
     bool weaponHeldTabActiveThisFrame = false;
-    if (ImGui::BeginTabBar("OrcOutFitWeaponSubTabs", ImGuiTabBarFlags_None)) {
-        if (ImGui::BeginTabItem(WT(OrcTextId::TabWeaponRender))) {
+    if (ImGui::BeginTabBar("OrcOutFitWeaponSubTabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+        if (OrcUiBeginTabItem(OrcTextId::TabWeaponRender)) {
+            weaponRenderTabActiveThisFrame = true;
             WeaponCfg* activeArr = g_uiWeapon1.empty() ? nullptr : g_uiWeapon1.data();
             WeaponCfg* activeArr2 = g_uiWeapon2.empty() ? nullptr : g_uiWeapon2.data();
             const int activeCount = (int)g_uiWeapon1.size();
@@ -241,75 +340,7 @@ void OrcWeaponsUiDrawWeaponsTab() {
                 if (std::fabs(c.rx) > 1000.0f || std::fabs(c.ry) > 1000.0f || std::fabs(c.rz) > 1000.0f) return false;
                 return true;
             };
-            auto IsDualCapable = [](int wt) -> bool {
-                if (wt <= 0 || g_cfg.empty() || wt >= (int)g_cfg.size()) return false;
-                CWeaponInfo* wi2 = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, 2);
-                if (wi2 && wi2->m_nFlags.bTwinPistol) return true;
-                CWeaponInfo* wi1 = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, 1);
-                return wi1 && wi1->m_nFlags.bTwinPistol;
-            };
-            char preview[128];
-            const WeaponCfg* pc = (g_uiWeaponIdx >= 0 && g_uiWeaponIdx < (int)g_cfg.size()) ? &g_cfg[g_uiWeaponIdx] : nullptr;
-            const int previewModelId = (g_uiWeaponIdx > 0 && g_uiWeaponIdx < (int)g_weaponModelId.size())
-                ? (g_uiWeaponSecondary ? g_weaponModelId2[g_uiWeaponIdx] : g_weaponModelId[g_uiWeaponIdx])
-                : 0;
-            _snprintf_s(preview, _TRUNCATE, "%s%s [%d][%d]",
-                         (pc && pc->name) ? pc->name : WT(OrcTextId::Weapon),
-                         g_uiWeaponSecondary ? " 2" : "",
-                         g_uiWeaponIdx, previewModelId);
-            if (OrcUiBeginControlRow("weapon", WT(OrcTextId::Weapon))) {
-                if (ImGui::BeginCombo("##value", preview)) {
-                    std::vector<char> localHas;
-                    localHas.assign(g_cfg.size(), 0);
-                    CPlayerPed* ped = FindPlayerPed(0);
-                    if (ped) {
-                        for (int s = 0; s < 13; s++) {
-                            auto& w = ped->m_aWeapons[s];
-                            const int wt = (int)w.m_eWeaponType;
-                            if (wt <= 0 || wt >= (int)localHas.size()) continue;
-                            CWeaponInfo* wi = CWeaponInfo::GetWeaponInfo(static_cast<eWeaponType>(wt), 1);
-                            const bool needsAmmo = wi && wi->m_nSlot >= 2 && wi->m_nSlot <= 9;
-                            if (needsAmmo && w.m_nAmmoTotal == 0) continue;
-                            localHas[wt] = 1;
-                        }
-                    }
-                    const int maxWtUi = std::min(256, (int)g_cfg.size() - 1);
-                    for (int wt = 0; wt <= maxWtUi; wt++) {
-                        const char* baseName = (wt >= 0 && wt < (int)g_cfg.size() && g_cfg[wt].name) ? g_cfg[wt].name : WT(OrcTextId::Weapon);
-                        char lbl[128];
-                        const int modelId = (wt > 0 && wt < (int)g_weaponModelId.size()) ? g_weaponModelId[wt] : 0;
-                        _snprintf_s(lbl, _TRUNCATE, "%s [%d][%d]", baseName, wt, modelId);
-                        const bool hasNow = (wt > 0 && wt < (int)localHas.size() && localHas[wt] != 0);
-                        if (ImGui::Selectable(lbl, (wt == g_uiWeaponIdx) && !g_uiWeaponSecondary)) { g_uiWeaponIdx = wt; g_uiWeaponSecondary = false; }
-                        if (hasNow) {
-                            ImDrawList* dl = ImGui::GetWindowDrawList();
-                            const ImVec2 mn = ImGui::GetItemRectMin();
-                            const ImVec2 mx = ImGui::GetItemRectMax();
-                            dl->AddRectFilled(mn, ImVec2(mn.x + OrcUiScaled(3.0f), mx.y), IM_COL32(60, 200, 120, 160), 0.0f);
-                        }
-                        if (g_considerWeaponSkills && IsDualCapable(wt)) {
-                            char lbl2[128];
-                            const int modelId2 = (wt > 0 && wt < (int)g_weaponModelId2.size()) ? g_weaponModelId2[wt] : 0;
-                            _snprintf_s(lbl2, _TRUNCATE, "%s 2 [%d][%d]", baseName, wt, modelId2);
-                            if (ImGui::Selectable(lbl2, (wt == g_uiWeaponIdx) && g_uiWeaponSecondary)) { g_uiWeaponIdx = wt; g_uiWeaponSecondary = true; }
-                            if (hasNow) {
-                                ImDrawList* dl = ImGui::GetWindowDrawList();
-                                const ImVec2 mn = ImGui::GetItemRectMin();
-                                const ImVec2 mx = ImGui::GetItemRectMax();
-                                dl->AddRectFilled(mn, ImVec2(mn.x + OrcUiScaled(3.0f), mx.y), IM_COL32(60, 200, 120, 160), 0.0f);
-                            }
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-                OrcUiEndControlRow();
-            }
-
-            int idx = g_uiWeaponIdx;
-            if (OrcUiInputInt("weaponid", WT(OrcTextId::WeaponSlotId), &idx, 1, 1)) {
-                if (idx >= 1 && idx < (int)g_cfg.size()) { g_uiWeaponIdx = idx; g_uiWeaponSecondary = false; }
-            }
-
+            DrawWeaponPicker("weapon", "weaponid");
             if (g_considerWeaponSkills && IsDualCapable(g_uiWeaponIdx)) {
                 OrcUiCheckbox("edit_second_weapon", WT(OrcTextId::EditSecondWeapon), &g_uiWeaponSecondary);
             } else {
@@ -321,7 +352,7 @@ void OrcWeaponsUiDrawWeaponsTab() {
             const int editingCount = g_uiWeaponSecondary ? activeCount2 : activeCount;
             const bool canEdit = (editingArr != nullptr && g_uiWeaponIdx >= 0 && g_uiWeaponIdx < editingCount);
             if (!canEdit) {
-                ImGui::TextDisabled("%s", WT(OrcTextId::WeaponEditorUnavailable));
+                OrcUiTextDisabledWrapped(WT(OrcTextId::WeaponEditorUnavailable));
             } else {
                 auto& c = editingArr[g_uiWeaponIdx];
                 OrcUiCheckbox("show_on_body", WT(OrcTextId::ShowOnBody), &c.enabled);
@@ -368,139 +399,47 @@ void OrcWeaponsUiDrawWeaponsTab() {
                 OrcUiDragFloat("wsc", WT(OrcTextId::Scale), &c.scale, 0.01f, 0.05f, 10.0f, "%.3f");
 
                 ImGui::Separator();
+                static OrcUiWriteFeedback saveGlobalFeedback;
                 if (OrcUiButtonFullWidth(WT(OrcTextId::SaveToGlobal))) {
-                    g_cfg = g_uiWeapon1;
-                    g_cfg2 = g_uiWeapon2;
-                    SaveAllWeaponsToIniFile(g_iniPath, g_cfg, g_cfg2);
-                    InvalidatePerSkinWeaponCache();
-                    SyncWeaponUiBuffersFromSkinPick();
+                    const bool written = SaveAllWeaponsToIniFile(g_iniPath, g_uiWeapon1, g_uiWeapon2);
+                    if (written) {
+                        g_cfg = g_uiWeapon1;
+                        g_cfg2 = g_uiWeapon2;
+                        InvalidatePerSkinWeaponCache();
+                    }
+                    saveGlobalFeedback.Report(written);
                 }
+                saveGlobalFeedback.Draw();
                 CPlayerPed* pl = FindPlayerPed(0);
                 const bool blockSkinSave = pl && pl->m_nPedType == PED_TYPE_PLAYER1 &&
                     (int)pl->m_nModelIndex == MODEL_PLAYER && !samp_bridge::IsSampPresent();
                 if (blockSkinSave) {
-                    ImGui::TextDisabled("%s", WT(OrcTextId::PerSkinPresetDisabledForCj));
-                } else if (!pedSkins.empty()) {
-                    if (OrcUiButtonFullWidth(WT(OrcTextId::SaveToSkinWeapons))) {
-                        const std::string& dff = pedSkins[(size_t)g_uiWeaponSkinListIdx].first;
-                        char outPath[MAX_PATH];
-                        _snprintf_s(outPath, _TRUNCATE, "%s\\%s.ini", g_gameWeaponsDir, dff.c_str());
-                        SaveAllWeaponsToIniFile(outPath, g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
-                        InvalidatePerSkinWeaponCache();
-                    }
+                    OrcUiTextDisabledWrapped(WT(OrcTextId::PerSkinPresetDisabledForCj));
+                } else if (skinRowOk) {
+                    DrawSaveSkinPresetButton(pedSkins[(size_t)g_uiWeaponSkinListIdx].first);
                 }
 
             }
 
             if (samp_bridge::IsSampBuildKnown()) {
                 if (g_sampAllowActivationKey)
-                    ImGui::TextDisabled("%s", OrcFormat(OrcTextId::ToggleCommandAndKeyFormat, g_toggleCommand.c_str(), VkToString(g_activationVk)).c_str());
+                    OrcUiTextDisabledWrapped(OrcFormat(OrcTextId::ToggleCommandAndKeyFormat, g_toggleCommand.c_str(), VkToString(g_activationVk)).c_str());
                 else
                     ImGui::TextWrapped("%s", OrcFormat(OrcTextId::ToggleChatFormat, g_toggleCommand.c_str()).c_str());
             } else {
-                ImGui::TextDisabled("%s", OrcFormat(OrcTextId::ToggleKeyFormat, VkToString(g_activationVk)).c_str());
+                OrcUiTextDisabledWrapped(OrcFormat(OrcTextId::ToggleKeyFormat, VkToString(g_activationVk)).c_str());
                 if (samp_bridge::IsSampPresent())
-                    ImGui::TextDisabled("%s", WT(OrcTextId::UnsupportedSampSpMode));
+                    OrcUiTextDisabledWrapped(WT(OrcTextId::UnsupportedSampSpMode));
             }
-            ImGui::EndTabItem();
+            OrcUiEndTabItem();
         }
 
-        if (ImGui::BeginTabItem(WT(OrcTextId::TabWeaponHeld))) {
+        if (OrcUiBeginTabItem(OrcTextId::TabWeaponHeld)) {
             weaponHeldTabActiveThisFrame = true;
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponHeldTabHint));
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponPresetOverwriteHint));
-            auto IsDualCapableHeld = [](int wt) -> bool {
-                if (wt <= 0 || g_cfg.empty() || wt >= (int)g_cfg.size()) return false;
-                CWeaponInfo* wi2 = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, 2);
-                if (wi2 && wi2->m_nFlags.bTwinPistol) return true;
-                CWeaponInfo* wi1 = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, 1);
-                return wi1 && wi1->m_nFlags.bTwinPistol;
-            };
-            auto ValidateHeldCfg = [](const HeldWeaponPoseCfg& h) -> bool {
-                auto Fin = [](float v) { return std::isfinite(v) != 0; };
-                if (!Fin(h.x) || !Fin(h.y) || !Fin(h.z) || !Fin(h.rx) || !Fin(h.ry) || !Fin(h.rz) || !Fin(h.scale)) return false;
-                if (h.scale <= 0.0f || h.scale > 1000.0f) return false;
-                if (std::fabs(h.x) > 100.0f || std::fabs(h.y) > 100.0f || std::fabs(h.z) > 100.0f) return false;
-                if (std::fabs(h.rx) > 1000.0f || std::fabs(h.ry) > 1000.0f || std::fabs(h.rz) > 1000.0f) return false;
-                return true;
-            };
-            HeldWeaponPoseCfg* activeHeldArr = nullptr;
-            int activeHeldCount = 0;
-            if (!g_uiHeld1.empty() && !g_uiHeld2.empty()) {
-                activeHeldArr = g_uiWeaponSecondary ? g_uiHeld2.data() : g_uiHeld1.data();
-                activeHeldCount = g_uiWeaponSecondary ? (int)g_uiHeld2.size() : (int)g_uiHeld1.size();
-            }
-
-            char previewH[128];
-            const WeaponCfg* pcH = (g_uiWeaponIdx >= 0 && g_uiWeaponIdx < (int)g_cfg.size()) ? &g_cfg[g_uiWeaponIdx] : nullptr;
-            const int previewModelIdH = (g_uiWeaponIdx > 0 && g_uiWeaponIdx < (int)g_weaponModelId.size())
-                ? (g_uiWeaponSecondary ? g_weaponModelId2[g_uiWeaponIdx] : g_weaponModelId[g_uiWeaponIdx])
-                : 0;
-            _snprintf_s(previewH, _TRUNCATE, "%s%s [%d][%d]",
-                (pcH && pcH->name) ? pcH->name : WT(OrcTextId::Weapon),
-                g_uiWeaponSecondary ? " 2" : "",
-                g_uiWeaponIdx, previewModelIdH);
-            if (OrcUiBeginControlRow("weapon_held", WT(OrcTextId::Weapon))) {
-                if (ImGui::BeginCombo("##value_held", previewH)) {
-                    std::vector<char> localHas;
-                    localHas.assign(g_cfg.size(), 0);
-                    CPlayerPed* pedHeld = FindPlayerPed(0);
-                    if (pedHeld) {
-                        for (int s = 0; s < 13; s++) {
-                            auto& w = pedHeld->m_aWeapons[s];
-                            const int wti = (int)w.m_eWeaponType;
-                            if (wti <= 0 || wti >= (int)localHas.size()) continue;
-                            CWeaponInfo* wi = CWeaponInfo::GetWeaponInfo(static_cast<eWeaponType>(wti), 1);
-                            const bool needsAmmo = wi && wi->m_nSlot >= 2 && wi->m_nSlot <= 9;
-                            if (needsAmmo && w.m_nAmmoTotal == 0) continue;
-                            localHas[wti] = 1;
-                        }
-                    }
-                    const int maxWtUi = std::min(256, (int)g_cfg.size() - 1);
-                    for (int wt = 0; wt <= maxWtUi; wt++) {
-                        const char* baseName = (wt >= 0 && wt < (int)g_cfg.size() && g_cfg[wt].name) ? g_cfg[wt].name : WT(OrcTextId::Weapon);
-                        char lbl[128];
-                        const int modelId = (wt > 0 && wt < (int)g_weaponModelId.size()) ? g_weaponModelId[wt] : 0;
-                        _snprintf_s(lbl, _TRUNCATE, "%s [%d][%d]", baseName, wt, modelId);
-                        const bool hasNow = (wt > 0 && wt < (int)localHas.size() && localHas[wt] != 0);
-                        if (ImGui::Selectable(lbl, (wt == g_uiWeaponIdx) && !g_uiWeaponSecondary)) {
-                            g_uiWeaponIdx = wt;
-                            g_uiWeaponSecondary = false;
-                        }
-                        if (hasNow) {
-                            ImDrawList* dl = ImGui::GetWindowDrawList();
-                            const ImVec2 mn = ImGui::GetItemRectMin();
-                            const ImVec2 mx = ImGui::GetItemRectMax();
-                            dl->AddRectFilled(mn, ImVec2(mn.x + OrcUiScaled(3.0f), mx.y), IM_COL32(60, 200, 120, 160), 0.0f);
-                        }
-                        if (g_considerWeaponSkills && IsDualCapableHeld(wt)) {
-                            char lbl2[128];
-                            const int modelId2 = (wt > 0 && wt < (int)g_weaponModelId2.size()) ? g_weaponModelId2[wt] : 0;
-                            _snprintf_s(lbl2, _TRUNCATE, "%s 2 [%d][%d]", baseName, wt, modelId2);
-                            if (ImGui::Selectable(lbl2, (wt == g_uiWeaponIdx) && g_uiWeaponSecondary)) {
-                                g_uiWeaponIdx = wt;
-                                g_uiWeaponSecondary = true;
-                            }
-                            if (hasNow) {
-                                ImDrawList* dl = ImGui::GetWindowDrawList();
-                                const ImVec2 mn = ImGui::GetItemRectMin();
-                                const ImVec2 mx = ImGui::GetItemRectMax();
-                                dl->AddRectFilled(mn, ImVec2(mn.x + OrcUiScaled(3.0f), mx.y), IM_COL32(60, 200, 120, 160), 0.0f);
-                            }
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-                OrcUiEndControlRow();
-            }
-            int idxH = g_uiWeaponIdx;
-            if (OrcUiInputInt("weaponid_held", WT(OrcTextId::WeaponSlotId), &idxH, 1, 1)) {
-                if (idxH >= 1 && idxH < (int)g_cfg.size()) {
-                    g_uiWeaponIdx = idxH;
-                    g_uiWeaponSecondary = false;
-                }
-            }
-            if (g_considerWeaponSkills && IsDualCapableHeld(g_uiWeaponIdx)) {
+            DrawWeaponPicker("weapon_held", "weaponid_held");
+            if (g_considerWeaponSkills && IsDualCapable(g_uiWeaponIdx)) {
                 OrcUiCheckbox("edit_second_weapon_held", WT(OrcTextId::EditSecondWeapon), &g_uiWeaponSecondary);
             } else {
                 g_uiWeaponSecondary = false;
@@ -508,6 +447,8 @@ void OrcWeaponsUiDrawWeaponsTab() {
 
             std::vector<std::string> heldCustomKeys;
             OrcCollectWeaponReplacementVariantKeys(g_uiWeaponIdx, heldCustomKeys);
+            if (std::find(heldCustomKeys.begin(), heldCustomKeys.end(), g_uiHeldCustomKey) == heldCustomKeys.end())
+                g_uiHeldCustomKey.clear();
             if (!heldCustomKeys.empty()) {
                 std::string previewCustom = g_uiHeldCustomKey.empty() ? WT(OrcTextId::DefaultHeldPose) : g_uiHeldCustomKey;
                 bool customSelectionChanged = false;
@@ -534,16 +475,16 @@ void OrcWeaponsUiDrawWeaponsTab() {
                         OrcPinWeaponReplacementChoiceForPed(local, g_uiWeaponIdx, g_uiHeldCustomKey);
                 }
             } else {
-                g_uiHeldCustomKey.clear();
-                ImGui::TextDisabled("%s", WT(OrcTextId::NoCustomVariantForWeapon));
+                OrcUiTextDisabledWrapped(WT(OrcTextId::NoCustomVariantForWeapon));
             }
 
             ImGui::Separator();
-            const bool canEditHeld = (activeHeldArr != nullptr && g_uiWeaponIdx >= 0 && g_uiWeaponIdx < activeHeldCount);
+            auto& activeHeld = g_uiWeaponSecondary ? g_uiHeld2 : g_uiHeld1;
+            const bool canEditHeld = g_uiWeaponIdx >= 0 && g_uiWeaponIdx < (int)activeHeld.size();
             if (!canEditHeld) {
-                ImGui::TextDisabled("%s", WT(OrcTextId::WeaponEditorUnavailable));
+                OrcUiTextDisabledWrapped(WT(OrcTextId::WeaponEditorUnavailable));
             } else {
-                HeldWeaponPoseCfg* chPtr = &activeHeldArr[g_uiWeaponIdx];
+                HeldWeaponPoseCfg* chPtr = &activeHeld[(size_t)g_uiWeaponIdx];
                 if (!g_uiHeldCustomKey.empty()) {
                     HeldWeaponCustomOverridesByWeapon& customTbl = g_uiWeaponSecondary ? g_uiHeldCustom2 : g_uiHeldCustom1;
                     if (g_uiWeaponIdx >= 0 && g_uiWeaponIdx < (int)customTbl.size()) {
@@ -552,7 +493,7 @@ void OrcWeaponsUiDrawWeaponsTab() {
                         if (it == byKey.end()) {
                             // Первый выбор custom-варианта: стартуем от базовой позы, чтобы
                             // слайдеры сразу давали видимый результат и не упирались в disabled=0.
-                            HeldWeaponPoseCfg seed = activeHeldArr[g_uiWeaponIdx];
+                            HeldWeaponPoseCfg seed = *chPtr;
                             if (seed.scale == 0.0f)
                                 seed.scale = 1.0f;
                             seed.enabled = true;
@@ -578,37 +519,27 @@ void OrcWeaponsUiDrawWeaponsTab() {
                 const bool blockSkinSaveH = plH && plH->m_nPedType == PED_TYPE_PLAYER1 &&
                     (int)plH->m_nModelIndex == MODEL_PLAYER && !samp_bridge::IsSampPresent();
                 if (blockSkinSaveH) {
-                    ImGui::TextDisabled("%s", WT(OrcTextId::PerSkinPresetDisabledForCj));
+                    OrcUiTextDisabledWrapped(WT(OrcTextId::PerSkinPresetDisabledForCj));
                 } else if (skinRowOk) {
-                    if (OrcUiButtonFullWidth(WT(OrcTextId::SaveToSkinWeapons))) {
-                        const std::string& dff = pedSkins[(size_t)g_uiWeaponSkinListIdx].first;
-                        char outPathH[MAX_PATH];
-                        _snprintf_s(outPathH, _TRUNCATE, "%s\\%s.ini", g_gameWeaponsDir, dff.c_str());
-                        bool heldAllOk = true;
-                        for (const HeldWeaponPoseCfg& hh : g_uiHeld1)
-                            if (!ValidateHeldCfg(hh)) heldAllOk = false;
-                        for (const HeldWeaponPoseCfg& hh : g_uiHeld2)
-                            if (!ValidateHeldCfg(hh)) heldAllOk = false;
-                        if (heldAllOk)
-                            SaveAllWeaponsToIniFile(outPathH, g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
-                        InvalidatePerSkinWeaponCache();
-                    }
+                    DrawSaveSkinPresetButton(pedSkins[(size_t)g_uiWeaponSkinListIdx].first);
                 }
             }
-            ImGui::EndTabItem();
+            OrcUiEndTabItem();
         }
 
-        if (ImGui::BeginTabItem(WT(OrcTextId::TabWeaponReplacement))) {
-            OrcUiCheckbox("weapon_replacement_enabled", WT(OrcTextId::EnableWeaponReplacement), &g_weaponReplacementEnabled);
-            OrcUiCheckbox("weapon_replacement_body", WT(OrcTextId::ReplaceWeaponsOnBody), &g_weaponReplacementOnBody);
-            if (OrcUiCheckbox("weapon_replacement_hands", WT(OrcTextId::ReplaceWeaponsInHands), &g_weaponReplacementInHands))
+        if (OrcUiBeginTabItem(OrcTextId::TabWeaponReplacement)) {
+            bool mainChanged = OrcUiCheckbox("weapon_replacement_enabled", WT(OrcTextId::EnableWeaponReplacement), &g_weaponReplacementEnabled);
+            mainChanged |= OrcUiCheckbox("weapon_replacement_body", WT(OrcTextId::ReplaceWeaponsOnBody), &g_weaponReplacementOnBody);
+            if (OrcUiCheckbox("weapon_replacement_hands", WT(OrcTextId::ReplaceWeaponsInHands), &g_weaponReplacementInHands)) {
                 OrcDestroyAllHeldWeaponReplacementInstances();
-            OrcUiCheckbox("weapon_hud_icon_guns_txd", WT(OrcTextId::WeaponHudIconFromGunsTxd), &g_weaponHudIconFromGunsTxd);
+                mainChanged = true;
+            }
+            mainChanged |= OrcUiCheckbox("weapon_hud_icon_guns_txd", WT(OrcTextId::WeaponHudIconFromGunsTxd), &g_weaponHudIconFromGunsTxd);
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponHudIconFromGunsTxdHint));
-            OrcUiCheckbox("weapon_replacement_rand_vanilla",
+            mainChanged |= OrcUiCheckbox("weapon_replacement_rand_vanilla",
                 WT(OrcTextId::WeaponReplacementRandomIncludeVanilla),
                 &g_weaponReplacementRandomIncludeVanilla);
-            OrcWeaponUiComboRandomPickMode("weapon_replacement_pick_mode", &g_weaponReplacementRandomPickMode);
+            mainChanged |= OrcWeaponUiComboRandomPickMode("weapon_replacement_pick_mode", &g_weaponReplacementRandomPickMode);
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponReplacementRandomIncludeVanillaHint));
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponReplacementHint));
             WeaponReplacementStats stats = OrcGetWeaponReplacementStats();
@@ -620,58 +551,57 @@ void OrcWeaponsUiDrawWeaponsTab() {
             ImGui::TextWrapped("%s", g_gameWeaponGunsDir);
             ImGui::TextWrapped("%s", g_gameWeaponGunsNickDir);
 
-            bool save = false, rescan = false;
-            OrcUiButtonPair(WT(OrcTextId::SaveMainFeatures), WT(OrcTextId::RescanWeaponReplacement), &save, &rescan);
-            if (save)
+            if (mainChanged)
                 SaveMainIni();
-            if (rescan)
-                DiscoverWeaponReplacements(true);
-            ImGui::EndTabItem();
+            static OrcUiWriteFeedback rescanFeedback;
+            if (OrcUiButtonFullWidth(WT(OrcTextId::RescanWeaponReplacement))) {
+                rescanFeedback.Report(DiscoverWeaponReplacements(true)
+                    ? OrcTextId::WeaponReplacementRescanned : OrcTextId::WeaponAssetRescanFailed);
+            }
+            rescanFeedback.Draw();
+            OrcUiEndTabItem();
         }
 
-        if (ImGui::BeginTabItem(WT(OrcTextId::TabWeaponSounds))) {
-            OrcUiCheckbox("weapon_custom_sounds", WT(OrcTextId::EnableCustomWeaponSounds), &g_weaponCustomSounds);
+        if (OrcUiBeginTabItem(OrcTextId::TabWeaponSounds)) {
+            bool mainChanged = OrcUiCheckbox("weapon_custom_sounds", WT(OrcTextId::EnableCustomWeaponSounds), &g_weaponCustomSounds);
             if (!g_weaponReplacementEnabled)
-                ImGui::TextDisabled("%s", WT(OrcTextId::WeaponSoundNeedsReplacementHint));
+                OrcUiTextDisabledWrapped(WT(OrcTextId::WeaponSoundNeedsReplacementHint));
             ImGui::BeginDisabled(!g_weaponCustomSounds);
-            OrcUiDragFloat("weapon_sound_gain", WT(OrcTextId::CustomWeaponSoundGain), &g_weaponCustomSoundGain, 0.01f, 0.0f,
+            mainChanged |= OrcUiDragFloat("weapon_sound_gain", WT(OrcTextId::CustomWeaponSoundGain), &g_weaponCustomSoundGain, 0.01f, 0.0f,
                 3.0f, "%.2f");
-            OrcUiDragFloat("weapon_sound_dist_thr", WT(OrcTextId::CustomWeaponSoundDistantThreshold),
+            mainChanged |= OrcUiDragFloat("weapon_sound_dist_thr", WT(OrcTextId::CustomWeaponSoundDistantThreshold),
                 &g_weaponCustomSoundDistantThreshold, 0.5f, 1.0f, 200.0f, "%.1f");
-            if (OrcUiInputInt("weapon_sound_max_alt", WT(OrcTextId::CustomWeaponSoundMaxAlternatives),
-                    &g_weaponCustomSoundMaxAlternatives, 1, 10))
-                OrcWeaponSoundUiClampGlobals();
-            OrcUiDragFloat("weapon_sound_dist_gain", WT(OrcTextId::CustomWeaponSoundDistantGain),
+            mainChanged |= OrcUiInputInt("weapon_sound_max_alt", WT(OrcTextId::CustomWeaponSoundMaxAlternatives),
+                &g_weaponCustomSoundMaxAlternatives, 1, 10);
+            mainChanged |= OrcUiDragFloat("weapon_sound_dist_gain", WT(OrcTextId::CustomWeaponSoundDistantGain),
                 &g_weaponCustomSoundDistantGain, 0.01f, 0.0f, 3.0f, "%.2f");
-            OrcUiCheckbox("weapon_audio_efx", WT(OrcTextId::WeaponAudioEfxReverb), &g_weaponAudioEfxReverb);
-            OrcUiCheckbox("weapon_audio_efx_int", WT(OrcTextId::WeaponAudioEfxInteriorOnly), &g_weaponAudioEfxInteriorOnly);
+            mainChanged |= OrcUiCheckbox("weapon_audio_efx", WT(OrcTextId::WeaponAudioEfxReverb), &g_weaponAudioEfxReverb);
+            mainChanged |= OrcUiCheckbox("weapon_audio_efx_int", WT(OrcTextId::WeaponAudioEfxInteriorOnly), &g_weaponAudioEfxInteriorOnly);
             ImGui::EndDisabled();
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponSoundHint));
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponSoundDistantGainHint));
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponSoundEarShotHint));
 
-            bool save = false, invalidate = false;
-            OrcUiButtonPair(WT(OrcTextId::SaveMainFeatures), WT(OrcTextId::RescanWeaponSoundCache), &save, &invalidate);
-            if (save) {
+            if (mainChanged) {
                 OrcWeaponSoundUiClampGlobals();
                 SaveMainIni();
             }
-            if (invalidate)
+            if (OrcUiButtonFullWidth(WT(OrcTextId::RescanWeaponSoundCache)))
                 OrcWeaponAudioInvalidateCaches();
-            ImGui::EndTabItem();
+            OrcUiEndTabItem();
         }
 
-        if (ImGui::BeginTabItem(WT(OrcTextId::TabWeaponTextures))) {
-            OrcUiCheckbox("weapon_textures_enabled", WT(OrcTextId::EnableWeaponTextures), &g_weaponTexturesEnabled);
+        if (OrcUiBeginTabItem(OrcTextId::TabWeaponTextures)) {
+            bool mainChanged = OrcUiCheckbox("weapon_textures_enabled", WT(OrcTextId::EnableWeaponTextures), &g_weaponTexturesEnabled);
             const bool textureNickUiOff = samp_bridge::IsSampPresent() && !samp_bridge::IsSampBuildKnown();
             if (textureNickUiOff)
                 ImGui::TextWrapped("%s", WT(OrcTextId::UnsupportedSampTextureNickBinding));
             ImGui::BeginDisabled(textureNickUiOff);
-            OrcUiCheckbox("weapon_texture_nick", WT(OrcTextId::WeaponTextureNickBinding), &g_weaponTextureNickMode);
+            mainChanged |= OrcUiCheckbox("weapon_texture_nick", WT(OrcTextId::WeaponTextureNickBinding), &g_weaponTextureNickMode);
             ImGui::EndDisabled();
-            OrcUiCheckbox("weapon_texture_random", WT(OrcTextId::WeaponTextureRandomMode), &g_weaponTextureRandomMode);
-            OrcWeaponUiComboRandomPickMode("weapon_texture_pick_mode", &g_weaponTextureRandomPickMode);
-            OrcUiCheckbox("weapon_texture_std_remap",
+            mainChanged |= OrcUiCheckbox("weapon_texture_random", WT(OrcTextId::WeaponTextureRandomMode), &g_weaponTextureRandomMode);
+            mainChanged |= OrcWeaponUiComboRandomPickMode("weapon_texture_pick_mode", &g_weaponTextureRandomPickMode);
+            mainChanged |= OrcUiCheckbox("weapon_texture_std_remap",
                 WT(OrcTextId::WeaponTextureStandardRemap),
                 &g_weaponTextureStandardRemap);
             ImGui::TextWrapped("%s", WT(OrcTextId::WeaponTextureStandardRemapHint));
@@ -683,17 +613,19 @@ void OrcWeaponsUiDrawWeaponsTab() {
                 stats.uniqueSkinTextures,
                 stats.randomSkinTextures,
                 stats.nickTextures).c_str());
-            ImGui::TextDisabled("%s", WT(OrcTextId::WeaponTextureStatsRemapNote));
+            OrcUiTextDisabledWrapped(WT(OrcTextId::WeaponTextureStatsRemapNote));
             ImGui::TextWrapped("%s", g_gameWeaponGunsDir);
             ImGui::TextWrapped("%s", g_gameWeaponGunsNickDir);
 
-            bool save = false, rescan = false;
-            OrcUiButtonPair(WT(OrcTextId::SaveMainFeatures), WT(OrcTextId::RescanWeaponTextures), &save, &rescan);
-            if (save)
+            if (mainChanged)
                 SaveMainIni();
-            if (rescan)
-                DiscoverWeaponTextures();
-            ImGui::EndTabItem();
+            static OrcUiWriteFeedback rescanFeedback;
+            if (OrcUiButtonFullWidth(WT(OrcTextId::RescanWeaponTextures))) {
+                rescanFeedback.Report(DiscoverWeaponTextures()
+                    ? OrcTextId::WeaponTexturesRescanned : OrcTextId::WeaponAssetRescanFailed);
+            }
+            rescanFeedback.Draw();
+            OrcUiEndTabItem();
         }
 
         ImGui::EndTabBar();
@@ -701,7 +633,9 @@ void OrcWeaponsUiDrawWeaponsTab() {
 
     // После всех DragFloat/Checkbox: буферы превью = актуальные значения этого же кадра (иначе live на кадр отстаёт,
     // а при рассинхроне имён скина превью могло не совпасть с `GetWeaponSkinIniLookupName` до фикса в main.cpp).
-    if (skinRowOk) {
+    if (skinRowOk && weaponRenderTabActiveThisFrame) {
+        g_livePreviewWeaponsActive = true;
+        g_livePreviewWeaponSkinDff = pedSkins[(size_t)g_uiWeaponSkinListIdx].first;
         g_livePreviewWeapon1 = g_uiWeapon1;
         g_livePreviewWeapon2 = g_uiWeapon2;
     }
@@ -715,8 +649,8 @@ void OrcWeaponsUiDrawWeaponsTab() {
         g_livePreviewHeldCustomKey = g_uiHeldCustomKey;
         g_livePreviewHeldCustomWeaponType = g_uiWeaponIdx;
         g_livePreviewHeldBaseWeaponType = g_uiWeaponIdx;
-        g_livePreviewHeldCustomForceActive = weaponHeldTabActiveThisFrame && !g_uiHeldCustomKey.empty();
-        g_livePreviewHeldBaseForceVanilla = weaponHeldTabActiveThisFrame && g_uiHeldCustomKey.empty();
-        g_livePreviewHeldUseSecondary = g_uiWeaponSecondary && weaponHeldTabActiveThisFrame;
+        g_livePreviewHeldCustomForceActive = !g_uiHeldCustomKey.empty();
+        g_livePreviewHeldBaseForceVanilla = g_uiHeldCustomKey.empty();
+        g_livePreviewHeldUseSecondary = g_uiWeaponSecondary;
     }
 }

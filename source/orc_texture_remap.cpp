@@ -19,10 +19,12 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
-#include <cctype>
+#include <charconv>
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -711,6 +713,16 @@ static void SelectRandomTextureRemaps(PedTextureRemapState& state) {
         SelectRandomTextureRemapsPerTexture(state);
 }
 
+static int ParseTextureRemapBindingId(const std::string& section) {
+    if (_strnicmp(section.c_str(), "Binding.", 8) != 0)
+        return -1;
+
+    int id = -1;
+    const char* end = section.c_str() + section.size();
+    const auto parsed = std::from_chars(section.c_str() + 8, end, id);
+    return parsed.ec == std::errc{} && parsed.ptr == end && id >= 0 ? id : -1;
+}
+
 static void LoadTextureRemapNickBindingsForDff(const char* dffName, int modelId) {
     const std::string key = TextureRemapDffKey(dffName, modelId);
     if (g_textureRemapNickBindingsByDff.find(key) != g_textureRemapNickBindingsByDff.end())
@@ -728,11 +740,12 @@ static void LoadTextureRemapNickBindingsForDff(const char* dffName, int modelId)
 
             for (const std::string& secStr : sections) {
                 const char* sec = secStr.c_str();
-                if (_strnicmp(sec, "Binding.", 8) != 0)
+                const int id = ParseTextureRemapBindingId(secStr);
+                if (id < 0)
                     continue;
 
                 TextureRemapNickBinding binding;
-                binding.id = atoi(sec + 8);
+                binding.id = id;
                 binding.enabled = doc.GetInt(sec, "Enabled", 1) != 0;
                 binding.nickListCsv = doc.GetString(sec, "Nicks", "");
                 binding.nicknames = ParseNickCsv(binding.nickListCsv);
@@ -971,22 +984,46 @@ static RwTexture* TextureRemapCollectTextureCB(RwTexture* texture, void* data) {
     return texture;
 }
 
-static void CollectTextureRemapVariants(
+static const TextureRemapTextureRef* FindTextureRemapBase(
+    const std::string& name,
+    const std::vector<TextureRemapTextureRef>& originals
+) {
+    const TextureRemapTextureRef* longest = nullptr;
+    size_t longestLength = 0;
+    for (const auto& original : originals) {
+        if (original.lowerName == name)
+            return nullptr; // A texture already used by a material is a base, too.
+
+        const size_t length = original.lowerName.size();
+        if (length > longestLength && name.size() > length + 1 &&
+            name[length] == '_' && name.compare(0, length, original.lowerName) == 0) {
+            longest = &original;
+            longestLength = length;
+        }
+    }
+    return longest;
+}
+
+static void CollectTextureRemapCandidates(
     PedTextureRemapState& state,
     const std::vector<TextureRemapTextureRef>& textures,
     const std::vector<TextureRemapTextureRef>& originals
 ) {
+    struct AutoNickMatch {
+        const TextureRemapTextureRef& texture;
+        const TextureRemapTextureRef& base;
+    };
+    std::vector<AutoNickMatch> autoNickMatches;
     for (const auto& texture : textures) {
-        const size_t remapPos = texture.lowerName.find("_remap");
-        if (remapPos == std::string::npos || remapPos == 0)
+        const TextureRemapTextureRef* original = FindTextureRemapBase(texture.lowerName, originals);
+        if (!original)
             continue;
 
-        const auto original = std::find_if(originals.begin(), originals.end(), [&](const auto& candidate) {
-            return candidate.lowerName.size() == remapPos &&
-                texture.lowerName.compare(0, remapPos, candidate.lowerName) == 0;
-        });
-        if (original == originals.end())
+        const std::string_view suffix = std::string_view(texture.lowerName).substr(original->lowerName.size());
+        if (suffix.rfind("_remap", 0) != 0) {
+            autoNickMatches.push_back({texture, *original});
             continue;
+        }
 
         const int slotIdx = GetOrAddTextureRemapSlot(state, *original);
         if (slotIdx < 0)
@@ -999,6 +1036,22 @@ static void CollectTextureRemapVariants(
         slot.remaps.push_back(texture.texture);
         slot.remapNames.push_back(texture.name);
         state.totalRemapTextures++;
+    }
+
+    // Keep regular variants first when a model has more applicable textures than available slots.
+    for (const AutoNickMatch& match : autoNickMatches) {
+        const int slotIdx = GetOrAddTextureRemapSlot(state, match.base);
+        if (slotIdx < 0)
+            continue;
+
+        TextureRemapSlotState& slot = state.slots[(size_t)slotIdx];
+        if (SlotHasAutoNickCandidate(slot, match.texture.texture, match.texture.name))
+            continue;
+
+        const size_t nickStart = match.base.lowerName.size() + 1;
+        slot.autoNickCandidates.push_back({
+            match.texture.texture, match.texture.name, match.texture.lowerName.substr(nickStart)});
+        state.totalAutoNickTextures++;
     }
 }
 
@@ -1075,62 +1128,6 @@ static bool ScanTextureRemapAssets(
     }
 }
 
-static void CollectAutoNickTextureCandidates(
-    PedTextureRemapState& state,
-    const std::vector<TextureRemapTextureRef>& textures,
-    const std::vector<TextureRemapTextureRef>& originals
-) {
-    for (const auto& texture : textures) {
-        if (!texture.texture || texture.name.empty())
-            continue;
-        if (texture.lowerName.find("_remap") != std::string::npos)
-            continue;
-
-        const TextureRemapTextureRef* bestOriginal = nullptr;
-        size_t bestLen = 0;
-        bool isOriginal = false;
-        for (const auto& original : originals) {
-            if (original.lowerName == texture.lowerName) {
-                isOriginal = true;
-                break;
-            }
-            const size_t len = original.lowerName.size();
-            if (len == 0 || texture.lowerName.size() <= len + 1)
-                continue;
-            if (texture.lowerName.compare(0, len, original.lowerName) != 0)
-                continue;
-            if (texture.lowerName[len] != '_')
-                continue;
-            if (len > bestLen) {
-                bestOriginal = &original;
-                bestLen = len;
-            }
-        }
-
-        if (isOriginal || !bestOriginal)
-            continue;
-
-        const std::string nickKey = texture.name.substr(bestLen + 1);
-        if (nickKey.empty())
-            continue;
-
-        const int slotIdx = GetOrAddTextureRemapSlot(state, *bestOriginal);
-        if (slotIdx < 0)
-            continue;
-
-        TextureRemapSlotState& slot = state.slots[(size_t)slotIdx];
-        if (SlotHasAutoNickCandidate(slot, texture.texture, texture.name))
-            continue;
-
-        TextureRemapAutoNickCandidate candidate;
-        candidate.texture = texture.texture;
-        candidate.textureName = texture.name;
-        candidate.nickKeyLower = TextureRemapToLowerAscii(nickKey);
-        slot.autoNickCandidates.push_back(std::move(candidate));
-        state.totalAutoNickTextures++;
-    }
-}
-
 static void ScanTextureRemaps(PedTextureRemapState& state) {
     std::vector<TextureRemapTextureRef> textures;
     TextureRemapMaterialScan scan{{}, {}, state.geometries};
@@ -1139,8 +1136,7 @@ static void ScanTextureRemaps(PedTextureRemapState& state) {
         return;
     }
 
-    CollectTextureRemapVariants(state, textures, scan.originals);
-    CollectAutoNickTextureCandidates(state, textures, scan.originals);
+    CollectTextureRemapCandidates(state, textures, scan.originals);
     if (state.totalRemapTextures > 0 || state.totalAutoNickTextures > 0) {
         for (const TextureRemapScannedMaterial& material : scan.materials) {
             const std::string& name = scan.originals[material.originalIndex].name;
@@ -1380,6 +1376,23 @@ void OrcCollectLocalPedTextureRemapNickBindings(std::vector<TextureRemapNickBind
     }
 }
 
+static int FindNextTextureRemapBindingId(const OrcIniDocument* doc) {
+    if (!doc || !doc->IsLoaded())
+        return 0;
+
+    constexpr int maxId = (std::numeric_limits<int>::max)();
+    int next = std::max(0, doc->GetInt("Main", "NextBindingId", 0));
+    std::vector<std::string> sections;
+    doc->GetAllSectionNames(sections);
+    for (const std::string& section : sections) {
+        const int id = ParseTextureRemapBindingId(section);
+        if (id == maxId)
+            return -1;
+        next = std::max(next, id + 1);
+    }
+    return next;
+}
+
 bool OrcSaveLocalPedTextureRemapNickBinding(const char* nickCsv) {
     std::vector<std::string> nicknames = ParseNickCsv(nickCsv ? nickCsv : "");
     if (nicknames.empty())
@@ -1392,16 +1405,17 @@ bool OrcSaveLocalPedTextureRemapNickBinding(const char* nickCsv) {
     const char* dff = TextureRemapPrimaryDff(*state);
     const std::string path = TextureRemapIniPathForDff(dff, state->modelId);
 
-    const OrcIniDocument* iniDoc = OrcIniCacheGet(path.c_str());
-    const int nextId = (iniDoc && iniDoc->IsLoaded()) ? iniDoc->GetInt("Main", "NextBindingId", 0) : 0;
-    const int id = nextId;
-    char nextBuf[32] = {};
-    _snprintf_s(nextBuf, _TRUNCATE, "%d", nextId + 1);
+    const int id = FindNextTextureRemapBindingId(OrcIniCacheGet(path.c_str()));
+    if (id < 0) {
+        OrcLogError("OrcSaveLocalPedTextureRemapNickBinding: no free binding ID in %s", path.c_str());
+        return false;
+    }
+    constexpr int maxId = (std::numeric_limits<int>::max)();
 
     char section[32] = {};
     _snprintf_s(section, _TRUNCATE, "Binding.%d", id);
     std::vector<OrcIniValue> values;
-    values.push_back({ "Main", "NextBindingId", nextBuf });
+    values.push_back({ "Main", "NextBindingId", std::to_string(id < maxId ? id + 1 : id) });
     values.push_back({ section, "Enabled", "1" });
     values.push_back({ section, "Nicks", nickCsv ? nickCsv : "" });
 
@@ -1422,8 +1436,10 @@ bool OrcSaveLocalPedTextureRemapNickBinding(const char* nickCsv) {
         values.push_back({ section, keyRemap, remapName });
     }
 
-    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit texture remap bindings.\n\n", values))
+    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit texture remap bindings.\n\n", values)) {
+        OrcLogError("OrcSaveLocalPedTextureRemapNickBinding: cannot write %s", path.c_str());
         return false;
+    }
 
     OrcIniCacheInvalidatePath(path.c_str());
     const std::string key = TextureRemapDffKey(dff, state->modelId);
@@ -1439,10 +1455,23 @@ bool OrcDeleteLocalPedTextureRemapNickBinding(int bindingId) {
 
     const char* dff = TextureRemapPrimaryDff(*state);
     const std::string path = TextureRemapIniPathForDff(dff, state->modelId);
-    char section[32] = {};
-    _snprintf_s(section, _TRUNCATE, "Binding.%d", bindingId);
-    if (!OrcIniDeleteSection(path.c_str(), section))
+    std::string section = "Binding." + std::to_string(bindingId);
+    const OrcIniDocument* doc = OrcIniCacheGet(path.c_str());
+    if (doc && !doc->SectionExists(section.c_str())) {
+        std::vector<std::string> sections;
+        doc->GetAllSectionNames(sections);
+        const auto match = std::find_if(sections.begin(), sections.end(), [bindingId](const std::string& existing) {
+            return ParseTextureRemapBindingId(existing) == bindingId;
+        });
+        if (match == sections.end())
+            return false;
+        section = *match;
+    }
+
+    if (!OrcIniDeleteSection(path.c_str(), section.c_str())) {
+        OrcLogError("OrcDeleteLocalPedTextureRemapNickBinding: cannot write %s", path.c_str());
         return false;
+    }
 
     OrcIniCacheInvalidatePath(path.c_str());
     const std::string key = TextureRemapDffKey(dff, state->modelId);
@@ -1499,9 +1528,18 @@ static void ApplyTextureRemaps(CPed* ped, RpClump* clump, PedTextureRemapState* 
     __try {
         for (const auto& binding : state->materials) {
             RwTexture* replacement = replacements[(size_t)binding.slot];
-            if (!replacement || binding.material->texture != binding.original)
+            if (!replacement)
                 continue;
-            g_textureRemapRestoreEntries.push_back({binding.material, binding.original, replacement});
+            RwTexture* original = binding.material->texture;
+            if (!original || original == replacement)
+                continue;
+            if (original != binding.original) {
+                const std::string& name = state->slots[(size_t)binding.slot].originalName;
+                if (strnlen_s(original->name, sizeof(original->name)) != name.size() ||
+                    _strnicmp(original->name, name.c_str(), name.size()) != 0)
+                    continue;
+            }
+            g_textureRemapRestoreEntries.push_back({binding.material, original, replacement});
             binding.material->texture = replacement;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {

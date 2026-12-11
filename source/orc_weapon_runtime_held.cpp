@@ -570,6 +570,7 @@ uintptr_t FindSilentPatchWeaponDraw() {
     };
     constexpr Profile profiles[] = {
         {0xAE30, 0x96A4, 0x9789, 0x9800}, // GTA San Andreas
+        {0xAFE0, 0x9844, 0x9929, 0x99A0}, // SilentPatch build used by 1TEST
         {0x9FD0, 0x8586, 0x865D, 0x86D0}, // GTA SAMP
         {0xBF80, 0x80BC, 0x81E4, 0x8250}, // Arizona
     };
@@ -675,9 +676,11 @@ bool OrcApplyHeldWeaponPoseToMatrix(RwMatrix& matrix, const HeldWeaponPoseCfg& p
 }
 
 bool OrcTryResolveHeldReplacementGunflash(CPed* ped, int wt, bool left,
-    RwObject*& outClone, const OrcHeldGunflash*& outGunflash) {
+    RwObject*& outClone, const OrcHeldGunflash*& outGunflash, const std::string** outReplacementKey) {
     outClone = nullptr;
     outGunflash = nullptr;
+    if (outReplacementKey)
+        *outReplacementKey = nullptr;
     if (!g_weaponReplacementEnabled || !g_weaponReplacementInHands || !CanModifyHeldWeapon(ped))
         return false;
     const auto it = g_heldWeapons.find(OrcSafeGetPedRef(ped));
@@ -688,6 +691,8 @@ bool OrcTryResolveHeldReplacementGunflash(CPed* ped, int wt, bool left,
         return false;
     outClone = replacement.object;
     outGunflash = &replacement.flash;
+    if (outReplacementKey)
+        *outReplacementKey = &it->second.replacementKey;
     return true;
 }
 

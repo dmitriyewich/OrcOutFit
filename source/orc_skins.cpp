@@ -28,6 +28,7 @@
 #include "samp_bridge.h"
 
 static std::string StandardSkinsIniPath();
+static bool IsMissingSkinPath(DWORD error);
 
 std::vector<CustomSkinCfg> g_customSkins;
 std::vector<StandardSkinCfg> g_standardSkins;
@@ -111,6 +112,7 @@ static constexpr int kSkinRandomVanillaChoice = -1;
 static constexpr int kSkinRandomInvalidChoice = -2;
 
 static std::unordered_map<int, SkinRandomPool> g_skinRandomPools;
+static std::vector<SkinRandomPoolInfo> g_skinRandomPoolsForUi;
 struct PedRandomSkinState {
     int pedRef;
     int modelId;
@@ -364,12 +366,13 @@ static void ReleaseRandomPoolSkinInstances() {
         for (auto& variant : entry.second.variants)
             DestroyCustomSkinInstance(variant);
     }
-    ResetRandomSkinSelections();
 }
 
 static void DestroyAllRandomPoolSkins() {
     ReleaseRandomPoolSkinInstances();
+    g_pedRandomSkinIdx.clear();
     g_skinRandomPools.clear();
+    g_skinRandomPoolsForUi.clear();
     g_skinRandomPoolModels = 0;
     g_skinRandomPoolVariants = 0;
 }
@@ -501,37 +504,35 @@ bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s) {
     return true;
 }
 
-static void LoadSkinCfgFromIni(CustomSkinCfg& s) {
-    if (s.iniPath.empty() || !OrcFileExistsA(s.iniPath.c_str())) {
-        s.bindToNick = false;
-        s.nickListCsv.clear();
-        s.nicknames.clear();
-        return;
-    }
+static bool LoadSkinCfgFromIni(CustomSkinCfg& s) {
     const OrcIniDocument* doc = OrcIniCacheGet(s.iniPath.c_str());
     if (!doc || !doc->IsLoaded()) {
-        s.bindToNick = false;
-        s.nickListCsv.clear();
-        s.nicknames.clear();
-        return;
+        if (GetFileAttributesA(s.iniPath.c_str()) == INVALID_FILE_ATTRIBUTES && IsMissingSkinPath(GetLastError())) {
+            CreateDefaultSkinIniIfMissing(s.iniPath);
+            return true;
+        }
+        OrcLogError("custom skin: cannot read bindings from %s", s.iniPath.c_str());
+        return false;
     }
     s.bindToNick = doc->GetInt("NickBinding", "Enabled", 0) != 0;
     s.nickListCsv = doc->GetString("NickBinding", "Nicks", "");
     s.nicknames = ParseNickCsv(s.nickListCsv);
+    return true;
 }
 
-void SaveSkinCfgToIni(const CustomSkinCfg& s) {
-    if (s.iniPath.empty()) return;
+bool SaveSkinCfgToIni(const CustomSkinCfg& s) {
+    if (s.iniPath.empty()) return false;
     const std::vector<OrcIniValue> values = {
         {"NickBinding", "Enabled", s.bindToNick ? "1" : "0"},
         {"NickBinding", "Nicks", s.nickListCsv},
     };
     if (!OrcIniWriteValues(s.iniPath.c_str(), kCustomSkinIniHeader, values)) {
         OrcLogError("SaveSkinCfgToIni: cannot write %s", s.iniPath.c_str());
-        return;
+        return false;
     }
     OrcIniCacheInvalidatePath(s.iniPath.c_str());
     InvalidateCustomSkinLookupCache();
+    return true;
 }
 
 static bool g_standardSkinLookupDirty = true;
@@ -567,18 +568,29 @@ StandardSkinCfg* OrcGetStandardSkinCfgByModelId(int modelId, bool createIfMissin
     return &g_standardSkins.back();
 }
 
-void LoadStandardSkinsFromIni() {
-    g_uiStdSkinEditModelId = -1;
-    g_standardSkins.clear();
-    InvalidateStandardSkinLookupCache();
+static bool IsMissingSkinPath(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
 
+OrcStandardSkinsLoadResult LoadStandardSkinsFromIni() {
     const std::string path = StandardSkinsIniPath();
     OrcIniCacheInvalidatePath(path.c_str());
-    if (!OrcFileExistsA(path.c_str())) return;
+    const DWORD attributes = GetFileAttributesA(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES && IsMissingSkinPath(GetLastError())) {
+        g_standardSkins.clear();
+        g_uiStdSkinEditModelId = -1;
+        InvalidateStandardSkinLookupCache();
+        OrcLogInfo("standard skins: binding file missing: %s", path.c_str());
+        return OrcStandardSkinsLoadResult::Missing;
+    }
 
     const OrcIniDocument* pdoc = OrcIniCacheGet(path.c_str());
-    if (!pdoc || !pdoc->IsLoaded()) return;
+    if (!pdoc || !pdoc->IsLoaded()) {
+        OrcLogError("standard skins: cannot read bindings from %s", path.c_str());
+        return OrcStandardSkinsLoadResult::Failed;
+    }
     const OrcIniDocument& doc = *pdoc;
+    std::vector<StandardSkinCfg> skins;
 
     const std::string entriesStr = doc.GetString("StandardSkins", "Entries", "");
     std::unordered_set<std::string> seen;
@@ -613,9 +625,13 @@ void LoadStandardSkinsFromIni() {
         cfg.bindToNick = doc.GetInt(sec.c_str(), "Enabled", 0) != 0;
         cfg.nickListCsv = doc.GetString(sec.c_str(), "Nicks", "");
         cfg.nicknames = ParseNickCsv(cfg.nickListCsv);
-        g_standardSkins.push_back(std::move(cfg));
+        skins.push_back(std::move(cfg));
     }
+    g_standardSkins = std::move(skins);
+    g_uiStdSkinEditModelId = -1;
+    InvalidateStandardSkinLookupCache();
     OrcLogInfo("LoadStandardSkinsFromIni: %zu entries from %s", g_standardSkins.size(), path.c_str());
+    return OrcStandardSkinsLoadResult::Loaded;
 }
 
 static void EnsureStandardSkinNickLookup() {
@@ -646,14 +662,18 @@ static void AddIniInt(std::vector<OrcIniValue>& values, const char* section, con
     AddIniValue(values, section, key, buf);
 }
 
-void SaveStandardSkinCfgToIni(const StandardSkinCfg& s) {
-    if (s.modelId < 0 || s.dffName.empty()) return;
-    if (!OrcIsValidStandardSkinModel(s.modelId)) return;
+bool SaveStandardSkinCfgToIni(const StandardSkinCfg& s) {
+    if (s.modelId < 0 || s.dffName.empty()) return false;
+    if (!OrcIsValidStandardSkinModel(s.modelId)) return false;
     const std::string path = StandardSkinsIniPath();
 
-    std::string entriesBuf;
-    if (const OrcIniDocument* doc = OrcIniCacheGet(path.c_str()); doc && doc->IsLoaded())
-        entriesBuf = doc->GetString("StandardSkins", "Entries", "");
+    OrcIniCacheInvalidatePath(path.c_str());
+    const OrcIniDocument* doc = OrcIniCacheGet(path.c_str());
+    if (!doc && (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES || !IsMissingSkinPath(GetLastError()))) {
+        OrcLogError("SaveStandardSkinCfgToIni: cannot read existing bindings from %s", path.c_str());
+        return false;
+    }
+    const std::string entriesBuf = doc ? doc->GetString("StandardSkins", "Entries", "") : std::string{};
     std::vector<std::string> entries = ParseCsvTokens(entriesBuf.c_str());
     const std::string wantLower = ToLowerAscii(s.dffName);
     bool found = false;
@@ -681,11 +701,13 @@ void SaveStandardSkinCfgToIni(const StandardSkinCfg& s) {
     AddIniInt(values, sec.c_str(), "ModelId", s.modelId);
     AddIniInt(values, sec.c_str(), "Enabled", s.bindToNick ? 1 : 0);
     AddIniValue(values, sec.c_str(), "Nicks", s.nickListCsv.c_str());
-    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game skin config.\n\n", values))
+    if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game skin config.\n\n", values)) {
         OrcLogError("SaveStandardSkinCfgToIni: cannot write %s", path.c_str());
-    else
-        OrcIniCacheInvalidatePath(path.c_str());
+        return false;
+    }
+    OrcIniCacheInvalidatePath(path.c_str());
     InvalidateStandardSkinLookupCache();
+    return true;
 }
 
 void OrcAppendSkinFeatureIniValues(std::vector<OrcIniValue>& values) {
@@ -708,18 +730,11 @@ void OrcAppendSkinModeIniValues(std::vector<OrcIniValue>& values) {
     AddIniValue(values, "SkinMode", "RandomPickMode", SkinRandomPickModeToIni(g_skinRandomPickMode));
 }
 
-void SaveSkinModeIni() {
-    std::vector<OrcIniValue> values;
-    OrcAppendSkinFeatureIniValues(values);
-    OrcAppendSkinModeIniValues(values);
-    if (!OrcIniWriteValues(g_iniPath, "; OrcOutFit configuration.\n\n", values))
-        OrcLogError("SaveSkinModeIni: cannot write %s", g_iniPath);
-}
-
 struct SkinFolderFiles {
     std::vector<std::string> dffs;
     std::unordered_map<std::string, std::string> txdsByBasename;
     size_t txdCount = 0;
+    DWORD readError = ERROR_SUCCESS;
 
     std::string FindTxd(const std::string& dir, const std::string& basename) const {
         const auto it = txdsByBasename.find(ToLowerAscii(basename));
@@ -735,8 +750,12 @@ static SkinFolderFiles ReadSkinFolderFiles(const std::string& dir) {
     SkinFolderFiles files;
     WIN32_FIND_DATAA data{};
     const HANDLE handle = FindFirstFileA(OrcJoinPath(dir, "*").c_str(), &data);
-    if (handle == INVALID_HANDLE_VALUE)
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND)
+            files.readError = error;
         return files;
+    }
 
     do {
         if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
@@ -751,7 +770,10 @@ static SkinFolderFiles ReadSkinFolderFiles(const std::string& dir) {
             ++files.txdCount;
         }
     } while (FindNextFileA(handle, &data));
+    const DWORD error = GetLastError();
     FindClose(handle);
+    if (error != ERROR_NO_MORE_FILES)
+        files.readError = error;
     std::sort(files.dffs.begin(), files.dffs.end(), [](const std::string& a, const std::string& b) {
         constexpr size_t extensionSize = 4; // ".dff"
         const int compared = _strnicmp(a.c_str(), b.c_str(), std::min(a.size(), b.size()) - extensionSize);
@@ -764,12 +786,21 @@ static SkinFolderFiles ReadSkinFolderFiles(const std::string& dir) {
     return files;
 }
 
-static void DiscoverRandomSkinPools() {
-    const std::string randomDir = OrcJoinPath(g_gameSkinDir, "Random");
+static bool ReadRandomSkinPools(const std::string& randomDir,
+    std::unordered_map<int, SkinRandomPool>& pools, int& variants) {
     WIN32_FIND_DATAA fd{};
     const HANDLE handle = FindFirstFileA(OrcJoinPath(randomDir, "*").c_str(), &fd);
-    if (handle == INVALID_HANDLE_VALUE)
-        return;
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (IsMissingSkinPath(error)) {
+            const DWORD attributes = GetFileAttributesA(randomDir.c_str());
+            if ((attributes == INVALID_FILE_ATTRIBUTES && IsMissingSkinPath(GetLastError())) ||
+                (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
+                return true;
+        }
+        OrcLogError("random skins: cannot open %s (Win32 %lu)", randomDir.c_str(), error);
+        return false;
+    }
 
     std::unordered_map<std::string, int> modelIdsByDff;
     for (int id = 0; id < static_cast<int>(g_pedModelNameById.size()); ++id) {
@@ -788,10 +819,15 @@ static void DiscoverRandomSkinPools() {
 
         const std::string poolDir = OrcJoinPath(randomDir, folder);
         const SkinFolderFiles files = ReadSkinFolderFiles(poolDir);
+        if (files.readError != ERROR_SUCCESS) {
+            FindClose(handle);
+            OrcLogError("random skins: cannot read %s (Win32 %lu)", poolDir.c_str(), files.readError);
+            return false;
+        }
         if (files.dffs.empty())
             continue;
 
-        SkinRandomPool& pool = g_skinRandomPools[model->second];
+        SkinRandomPool& pool = pools[model->second];
         pool.folderName = folder;
         pool.variants.reserve(files.dffs.size());
         for (const auto& name : files.dffs) {
@@ -804,40 +840,122 @@ static void DiscoverRandomSkinPools() {
             skin.remapFallbackKey = folder;
             pool.variants.push_back(std::move(skin));
         }
-        g_skinRandomPoolVariants += static_cast<int>(files.dffs.size());
+        variants += static_cast<int>(files.dffs.size());
     } while (FindNextFileA(handle, &fd));
+    const DWORD error = GetLastError();
     FindClose(handle);
-
-    g_skinRandomPoolModels = static_cast<int>(g_skinRandomPools.size());
-    OrcLogInfo("DiscoverRandomSkinPools: %d pools, %d variants in %s",
-               g_skinRandomPoolModels, g_skinRandomPoolVariants, randomDir.c_str());
+    if (error == ERROR_NO_MORE_FILES)
+        return true;
+    OrcLogError("random skins: cannot enumerate %s (Win32 %lu)", randomDir.c_str(), error);
+    return false;
 }
 
-void DiscoverCustomSkins() {
+static void PreserveRandomSkinSelections(std::unordered_map<int, SkinRandomPool>& pools) {
+    SyncRandomSkinSelectionSettings();
+    for (auto it = g_pedRandomSkinIdx.begin(); it != g_pedRandomSkinIdx.end();) {
+        PedRandomSkinState& state = it->second;
+        auto next = pools.find(state.modelId);
+        CPed* ped = GetRandomPedByRef(state.pedRef);
+        if (!ped || ped != it->first || ped->m_nModelIndex != state.modelId || next == pools.end()) {
+            it = g_pedRandomSkinIdx.erase(it);
+            continue;
+        }
+
+        SkinRandomPool& pool = next->second;
+        if (state.variant >= 0) {
+            const SkinRandomPool& previous = g_skinRandomPools.at(state.modelId);
+            const std::string& name = previous.variants[static_cast<size_t>(state.variant)].name;
+            const auto match = std::find_if(pool.variants.begin(), pool.variants.end(), [&](const CustomSkinCfg& variant) {
+                return _stricmp(variant.name.c_str(), name.c_str()) == 0;
+            });
+            state.variant = static_cast<int>(match - pool.variants.begin());
+        }
+        if (!IsValidSkinRandomChoice(pool, state.variant)) {
+            it = g_pedRandomSkinIdx.erase(it);
+            continue;
+        }
+
+        if (g_skinRandomStatePickMode != ORC_RANDOM_PICK_RANDOM) {
+            const std::string key = std::to_string(state.pedRef);
+            pool.trackedAssignments.emplace(key, state.variant);
+            if (g_skinRandomStatePickMode == ORC_RANDOM_PICK_SEQUENTIAL)
+                pool.sequentialState.activeChoiceKeys.insert(key);
+            else
+                pool.noRepeatState.activeChoiceKeys.insert(key);
+        }
+        ++it;
+    }
+}
+
+static bool DiscoverRandomSkinPools() {
+    const std::string dir = OrcJoinPath(g_gameSkinDir, "Random");
+    std::unordered_map<int, SkinRandomPool> pools;
+    int variants = 0;
+    if (!ReadRandomSkinPools(dir, pools, variants))
+        return false;
+
+    std::vector<SkinRandomPoolInfo> skinList;
+    skinList.reserve(pools.size());
+    for (const auto& entry : pools) {
+        SkinRandomPoolInfo info;
+        info.dffName = entry.second.folderName;
+        info.modelId = entry.first;
+        info.variants = static_cast<int>(entry.second.variants.size());
+        skinList.push_back(std::move(info));
+    }
+    std::sort(skinList.begin(), skinList.end(), [](const SkinRandomPoolInfo& a, const SkinRandomPoolInfo& b) {
+        return a.modelId < b.modelId;
+    });
+
+    PreserveRandomSkinSelections(pools);
+    ReleaseRandomPoolSkinInstances();
+    g_skinRandomPools.swap(pools);
+    g_skinRandomPoolsForUi.swap(skinList);
+    g_skinRandomPoolModels = static_cast<int>(g_skinRandomPools.size());
+    g_skinRandomPoolVariants = variants;
+    OrcLogInfo("DiscoverRandomSkinPools: %d pools, %d variants, %zu retained selections in %s",
+               g_skinRandomPoolModels, g_skinRandomPoolVariants, g_pedRandomSkinIdx.size(), dir.c_str());
+    return true;
+}
+
+bool OrcRescanRandomSkinPools() {
+    if (!DiscoverRandomSkinPools())
+        return false;
     OrcTextureRemapInvalidateStates();
     OrcTextureRemapRefreshAdditionalTxds();
-    OrcSkinNativeOnSkinAssetsReleased();
-    for (auto& skin : g_customSkins) {
-        OrcIniCacheInvalidatePath(skin.iniPath.c_str());
-        DestroyCustomSkinInstance(skin);
-    }
-    g_customSkins.clear();
-    g_selectedSkinCacheIdx = -1;
-    g_selectedSkinCacheName.clear();
-    InvalidateCustomSkinLookupCache();
-    DestroyAllRandomPoolSkins();
-    g_uiSkinIdx = 0;
-    g_uiSkinEditIdx = -1;
+    return true;
+}
 
-    const DWORD attributes = GetFileAttributesA(g_gameSkinDir);
-    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        OrcLogInfo("Skins folder missing or not a directory: %s", g_gameSkinDir);
-        return;
-    }
+bool DiscoverCustomSkins() {
     const std::string dir = g_gameSkinDir;
-    const SkinFolderFiles files = ReadSkinFolderFiles(dir);
+    const DWORD attributes = GetFileAttributesA(dir.c_str());
+    const DWORD attributeError = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    SkinFolderFiles files;
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        if (!IsMissingSkinPath(attributeError)) {
+            OrcLogError("custom skins: cannot open %s (Win32 %lu)", dir.c_str(), attributeError);
+            return false;
+        }
+    } else {
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            OrcLogError("custom skins: path is not a directory: %s", dir.c_str());
+            return false;
+        }
+        files = ReadSkinFolderFiles(dir);
+        if (files.readError != ERROR_SUCCESS) {
+            OrcLogError("custom skins: cannot enumerate %s (Win32 %lu)", dir.c_str(), files.readError);
+            return false;
+        }
+    }
+
+    for (const auto& skin : g_customSkins)
+        OrcIniCacheInvalidatePath(skin.iniPath.c_str());
+
+    bool bindingsLoaded = true;
     const std::string selected = ToLowerAscii(g_skinSelectedName);
-    g_customSkins.reserve(files.dffs.size());
+    int selectedIdx = 0;
+    std::vector<CustomSkinCfg> skins;
+    skins.reserve(files.dffs.size());
     for (const auto& name : files.dffs) {
         const std::string base = OrcBaseNameNoExt(name);
         CustomSkinCfg skin;
@@ -846,29 +964,41 @@ void DiscoverCustomSkins() {
         skin.txdPath = files.FindTxd(dir, base);
         skin.iniPath = OrcJoinPath(dir, base + ".ini");
         skin.remapKey = base;
-        CreateDefaultSkinIniIfMissing(skin.iniPath);
-        LoadSkinCfgFromIni(skin);
+        if (!LoadSkinCfgFromIni(skin)) {
+            bindingsLoaded = false;
+            const auto previous = std::find_if(g_customSkins.begin(), g_customSkins.end(), [&](const CustomSkinCfg& old) {
+                return _stricmp(old.iniPath.c_str(), skin.iniPath.c_str()) == 0;
+            });
+            if (previous != g_customSkins.end()) {
+                skin.bindToNick = previous->bindToNick;
+                skin.nickListCsv = previous->nickListCsv;
+                skin.nicknames = previous->nicknames;
+            }
+        }
         if (ToLowerAscii(base) == selected)
-            g_uiSkinIdx = static_cast<int>(g_customSkins.size());
-        g_customSkins.push_back(std::move(skin));
+            selectedIdx = static_cast<int>(skins.size());
+        skins.push_back(std::move(skin));
     }
+
+    OrcTextureRemapInvalidateStates();
+    OrcTextureRemapRefreshAdditionalTxds();
+    OrcSkinNativeOnSkinAssetsReleased();
+    for (auto& skin : g_customSkins)
+        DestroyCustomSkinInstance(skin);
+
+    g_customSkins.swap(skins);
+    g_selectedSkinCacheIdx = -1;
+    g_selectedSkinCacheName.clear();
+    InvalidateCustomSkinLookupCache();
+    g_uiSkinIdx = selectedIdx;
+    g_uiSkinEditIdx = -1;
     OrcLogInfo("DiscoverCustomSkins: %zu skins in %s", g_customSkins.size(), g_gameSkinDir);
-    DiscoverRandomSkinPools();
+    const bool poolsLoaded = DiscoverRandomSkinPools();
+    return bindingsLoaded && poolsLoaded;
 }
 
-void OrcCollectRandomSkinPools(std::vector<SkinRandomPoolInfo>& out) {
-    out.clear();
-    out.reserve(g_skinRandomPools.size());
-    for (const auto& entry : g_skinRandomPools) {
-        SkinRandomPoolInfo info;
-        info.dffName = entry.second.folderName;
-        info.modelId = entry.first;
-        info.variants = static_cast<int>(entry.second.variants.size());
-        out.push_back(std::move(info));
-    }
-    std::sort(out.begin(), out.end(), [](const SkinRandomPoolInfo& a, const SkinRandomPoolInfo& b) {
-        return a.modelId < b.modelId;
-    });
+const std::vector<SkinRandomPoolInfo>& OrcGetRandomSkinPools() {
+    return g_skinRandomPoolsForUi;
 }
 
 // OrcCollectPedSkins вынесена в orc_ped_index.cpp.
@@ -934,12 +1064,13 @@ const char* OrcGetSelectedManualSkinDffName() {
     return OrcIsValidStandardSkinModel(modelId) ? OrcTryGetPedModelNameById(modelId) : nullptr;
 }
 
-OrcResolvedPedSkin OrcResolveSkinForPedModel(CPed* ped, CPlayerPed* localPlayer, int baseModelId) {
+OrcResolvedPedSkin OrcResolveSkinForPed(CPed* ped, CPlayerPed* localPlayer) {
     OrcResolvedPedSkin result;
-    if (!ped || (!g_skinModeEnabled && !g_skinRandomFromPools)) return result;
+    if (!ped) return result;
     result.isLocalPed = ped == localPlayer;
+    if (!g_skinModeEnabled) return result;
 
-    if (g_skinModeEnabled && g_skinNickMode && samp_bridge::IsSampBuildKnown()) {
+    if (g_skinNickMode && samp_bridge::IsSampBuildKnown()) {
         // Avoid a player-pool lookup per ped when there are no nick bindings.
         EnsureCustomSkinNickLookup();
         EnsureStandardSkinNickLookup();
@@ -959,27 +1090,27 @@ OrcResolvedPedSkin OrcResolveSkinForPedModel(CPed* ped, CPlayerPed* localPlayer,
         }
     }
 
-    if (result.isLocalPed && g_skinModeEnabled && g_skinLocalPreferSelected) {
+    if (result.isLocalPed && g_skinLocalPreferSelected) {
         if (g_skinSelectedSource == SKIN_SELECTED_CUSTOM)
             result.custom = GetSelectedSkin();
         else
             result.standard = GetSelectedStandardSkin();
-        if (result.custom || result.standard)
-            return result;
     }
-
-    result.fromRandomPool = ResolveRandomSkinForPedModel(ped, baseModelId, &result.custom);
     return result;
 }
 
-OrcResolvedPedSkin OrcResolveSkinForPed(CPed* ped, CPlayerPed* localPlayer) {
-    return OrcResolveSkinForPedModel(ped, localPlayer, ped ? (int)ped->m_nModelIndex : -1);
+OrcResolvedPedSkin OrcResolveSkinForPedModel(CPed* ped, CPlayerPed* localPlayer, int baseModelId) {
+    OrcResolvedPedSkin result = OrcResolveSkinForPed(ped, localPlayer);
+    if (!result.custom && !result.standard)
+        result.fromRandomPool = ResolveRandomSkinForPedModel(ped, baseModelId, &result.custom);
+    return result;
 }
 
 void OrcSkinsReleaseAssets() {
     OrcSkinNativeOnSkinAssetsReleased();
     for (auto& s : g_customSkins) DestroyCustomSkinInstance(s);
     ReleaseRandomPoolSkinInstances();
+    ResetRandomSkinSelections();
 }
 
 void OrcSkinsShutdown() {

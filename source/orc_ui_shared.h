@@ -5,7 +5,23 @@
 #include <utility>
 #include <vector>
 
+enum class OrcTextId;
+
+class OrcUiWriteFeedback {
+public:
+    void Report(bool ok);
+    void Report(OrcTextId message);
+    void Draw() const;
+
+private:
+    double showUntil_ = 0.0;
+    OrcTextId message_{};
+};
+
 // Shared ImGui row helpers (implemented in orc_ui.cpp, used by orc_weapons_ui.cpp).
+bool OrcUiBeginTabItem(OrcTextId id, bool scrollContent = true);
+void OrcUiEndTabItem(bool scrollContent = true);
+void OrcUiTextDisabledWrapped(const char* text);
 bool OrcUiButtonFullWidth(const char* label);
 void OrcUiButtonPair(const char* first, const char* second, bool* firstClicked, bool* secondClicked);
 bool OrcUiBeginControlRow(const char* id, const char* label);

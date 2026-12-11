@@ -35,8 +35,8 @@ struct WeaponTextureAsset {
     bool loadAttempted = false;
 };
 
-void DiscoverWeaponReplacements(bool rerollStickyChoices);
-void DiscoverWeaponTextures();
+bool DiscoverWeaponReplacements(bool rerollStickyChoices);
+bool DiscoverWeaponTextures();
 
 WeaponReplacementStats OrcGetWeaponReplacementStats();
 WeaponTextureStats OrcGetWeaponTextureStats();

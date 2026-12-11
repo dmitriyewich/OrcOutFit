@@ -9,6 +9,7 @@
 #include "CWeaponInfo.h"
 #include "CFileLoader.h"
 #include "CStreaming.h"
+#include "CTimer.h"
 #include "CModelInfo.h"
 #include "CBaseModelInfo.h"
 #include "eModelInfoType.h"
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <cstdarg>
 #include <cmath>
+#include <charconv>
 #include <algorithm>
 #include <array>
 #include <string>
@@ -347,156 +349,43 @@ const char* OrcTryGetPedModelNameById(int modelId) {
 }
 
 static void InitWeaponTypesAndStorage() {
-    // Важно: `WeaponCfg::name` хранит `const char*` на строковые буферы `g_weaponNameStore`.
-    // Поэтому скан делаем однократно, чтобы не инвалидировать эти указатели при повторных `SetupDefaults()`.
-    if (g_weaponTypesReady) return;
-    g_weaponTypesReady = false;
+    if (g_weaponTypesReady)
+        return;
 
-    // Ensure we capture weapon IDE object names as early as possible.
     OrcWeaponsEnsureWeaponDatHookInstalled();
     EnsurePedDatHookInstalled();
 
-    __try {
-
-        // Primary source of truth: LoadWeaponObject hook results (model id -> DFF name) + weapon info model ids.
-        // Fallback: `aWeaponInfo[]` (SDK fixed array).
-        const int baseMax = MAX_WEAPON_INFOS - 1;
-        int maxId = 0;
-        g_availableWeaponTypes.clear();
-
-        for (int wt = 1; wt <= 255; wt++) {
-            int mid = 0;
-            if (wt < (int)g_weaponDatModelId.size()) mid = g_weaponDatModelId[wt];
-            if (mid <= 0 && wt <= baseMax) mid = aWeaponInfo[wt].m_nModelId;
-            if (mid > 0) {
-                OrcWeaponsMapLoadedModelIdToType(wt, mid);
-                g_availableWeaponTypes.push_back(wt);
-                if (wt > maxId) maxId = wt;
-            }
-        }
-        if (maxId <= 0) maxId = baseMax;
-
-        std::sort(g_availableWeaponTypes.begin(), g_availableWeaponTypes.end());
-        g_availableWeaponTypes.erase(std::unique(g_availableWeaponTypes.begin(), g_availableWeaponTypes.end()), g_availableWeaponTypes.end());
-
-        g_cfg.assign(maxId + 1, {});
-        g_cfg2.assign(maxId + 1, {});
-        g_weaponModelId.assign(maxId + 1, 0);
-        g_weaponModelId2.assign(maxId + 1, 0);
-        g_weaponNameStore.assign(maxId + 1, {});
-
-        for (int wt : g_availableWeaponTypes) {
-            // Don't touch ms_aWeaponNames here: in some modpacks it can be invalid early
-            // and trigger SEH; stable names are enough for UI.
-            if (wt < (int)g_weaponDatIdeName.size() && !g_weaponDatIdeName[wt].empty())
-                g_weaponNameStore[wt] = g_weaponDatIdeName[wt];
-            else
-                g_weaponNameStore[wt] = "Weapon" + std::to_string(wt);
-            g_cfg[wt].name = g_weaponNameStore[wt].c_str();
-
-            // Prefer LoadWeaponObject hook model id, fallback to aWeaponInfo / GetWeaponInfo.
-            if (wt < (int)g_weaponDatModelId.size() && g_weaponDatModelId[wt] > 0)
-                g_weaponModelId[wt] = g_weaponDatModelId[wt];
-            else if (wt <= baseMax)
-                g_weaponModelId[wt] = aWeaponInfo[wt].m_nModelId;
-
-            if (wt <= baseMax)
-                g_weaponModelId2[wt] = aWeaponInfo[wt].m_nModelId2;
-
-            if (wt > baseMax || g_weaponModelId[wt] <= 0 || g_weaponModelId2[wt] <= 0) {
-                __try {
-                    CWeaponInfo* wi = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, 1);
-                    if (wi) {
-                        if (g_weaponModelId[wt] <= 0 && wi->m_nModelId > 0)
-                            g_weaponModelId[wt] = wi->m_nModelId;
-                        if (g_weaponModelId2[wt] <= 0 && wi->m_nModelId2 > 0)
-                            g_weaponModelId2[wt] = wi->m_nModelId2;
-                        if (g_weaponModelId[wt] > 0)
-                            OrcWeaponsMapLoadedModelIdToType(wt, g_weaponModelId[wt]);
-                    }
-                } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            }
-        }
-
-        g_weaponTypesReady = true;
-        static bool s_weaponTypesLogged = false;
-        if (!s_weaponTypesLogged) {
-            s_weaponTypesLogged = true;
-            size_t namedFromIde = 0;
-            for (int wt : g_availableWeaponTypes) {
-                if (wt > 0 && wt < (int)g_weaponDatIdeName.size() && !g_weaponDatIdeName[(size_t)wt].empty())
-                    ++namedFromIde;
-            }
-            OrcLogInfo("weapon types ready: %zu entries, dff names=%zu", g_availableWeaponTypes.size(), namedFromIde);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        OrcLogError("InitWeaponTypesAndStorage: SEH ex=0x%08X, using fallback weapon list",
-            GetExceptionCode());
-        // Если список уже частично заполнен (часто бывает из-за SEH в extra-скане),
-        // не обнуляем его обратно в `1..68`. Оставляем то, что успело найтись,
-        // и просто строим cfg под текущий maxId.
-        if (!g_availableWeaponTypes.empty()) {
-            int maxId = 0;
-            for (int wt : g_availableWeaponTypes) if (wt > maxId) maxId = wt;
-            if (maxId <= 0) maxId = MAX_WEAPON_INFOS - 1;
-
-            std::sort(g_availableWeaponTypes.begin(), g_availableWeaponTypes.end());
-            g_availableWeaponTypes.erase(std::unique(g_availableWeaponTypes.begin(), g_availableWeaponTypes.end()), g_availableWeaponTypes.end());
-
-            g_cfg.assign(maxId + 1, {});
-            g_cfg2.assign(maxId + 1, {});
-            g_weaponModelId.assign(maxId + 1, 0);
-            g_weaponModelId2.assign(maxId + 1, 0);
-            g_weaponNameStore.assign(maxId + 1, {});
-            for (int wt : g_availableWeaponTypes) {
-                int mid = 0;
-                if (wt < (int)g_weaponDatModelId.size())
-                    mid = g_weaponDatModelId[(size_t)wt];
-                const int baseMax2 = MAX_WEAPON_INFOS - 1;
-                if (mid <= 0 && wt <= baseMax2)
-                    mid = aWeaponInfo[wt].m_nModelId;
-                if (mid > 0)
-                    OrcWeaponsMapLoadedModelIdToType(wt, mid);
-
-                if (wt < (int)g_weaponDatIdeName.size() && !g_weaponDatIdeName[wt].empty())
-                    g_weaponNameStore[wt] = g_weaponDatIdeName[wt];
-                else
-                    g_weaponNameStore[wt] = "Weapon" + std::to_string(wt);
-                g_cfg[wt].name = g_weaponNameStore[wt].c_str();
-                if (wt <= baseMax2) {
-                    g_weaponModelId[wt] = aWeaponInfo[wt].m_nModelId;
-                    g_weaponModelId2[wt] = aWeaponInfo[wt].m_nModelId2;
-                }
-            }
-        } else {
-            const int fallbackMax = std::min(255, MAX_WEAPON_INFOS - 1);
-            g_availableWeaponTypes.clear();
-            for (int wt = 1; wt <= fallbackMax; wt++) g_availableWeaponTypes.push_back(wt);
-
-            g_cfg.assign(fallbackMax + 1, {});
-            g_cfg2.assign(fallbackMax + 1, {});
-            g_weaponModelId.assign(fallbackMax + 1, 0);
-            g_weaponModelId2.assign(fallbackMax + 1, 0);
-            g_weaponNameStore.assign(fallbackMax + 1, {});
-            for (int wt : g_availableWeaponTypes) {
-                if (aWeaponInfo[wt].m_nModelId > 0)
-                    OrcWeaponsMapLoadedModelIdToType(wt, aWeaponInfo[wt].m_nModelId);
-                g_weaponNameStore[wt] = "Weapon" + std::to_string(wt);
-                if (wt < (int)g_weaponDatIdeName.size() && !g_weaponDatIdeName[wt].empty())
-                    g_weaponNameStore[wt] = g_weaponDatIdeName[wt];
-                g_cfg[wt].name = g_weaponNameStore[wt].c_str();
-                g_weaponModelId[wt] = aWeaponInfo[wt].m_nModelId;
-                g_weaponModelId2[wt] = aWeaponInfo[wt].m_nModelId2;
-            }
-        }
-        g_weaponTypesReady = true;
-        OrcLogInfo("weapon types fallback ready: %zu entries", g_availableWeaponTypes.size());
+    g_availableWeaponTypes.clear();
+    g_weaponModelId.assign(256, 0);
+    g_weaponModelId2.assign(256, 0);
+    int maxId = WEAPONTYPE_PARACHUTE;
+    size_t namedFromIde = 0;
+    for (int wt = 1; wt <= 255; ++wt) {
+        const OrcWeaponModelIds models = OrcWeaponsReadLoadedModelIds(wt);
+        if (models.primary <= 0)
+            continue;
+        g_availableWeaponTypes.push_back(wt);
+        maxId = std::max(maxId, wt);
+        g_weaponModelId[wt] = models.primary;
+        g_weaponModelId2[wt] = models.secondary;
+        OrcWeaponsMapLoadedModelIdToType(wt, models.primary);
+        if (!g_weaponDatIdeName[wt].empty())
+            ++namedFromIde;
     }
+
+    g_weaponModelId.resize(maxId + 1);
+    g_weaponModelId2.resize(maxId + 1);
+    g_cfg.assign(maxId + 1, {});
+    g_cfg2.assign(maxId + 1, {});
+    g_weaponNameStore.assign(maxId + 1, {});
     const size_t modelCacheEntries = OrcWeaponsRebuildRuntimeModelCache(
         g_availableWeaponTypes, g_weaponModelId, g_weaponModelId2);
+    g_weaponTypesReady = true;
+    OrcLogInfo("weapon types ready: %zu entries, dff names=%zu", g_availableWeaponTypes.size(), namedFromIde);
     OrcLogInfo("weapon model cache ready: entries=%zu source=weaponDat modelResolveGetWeaponInfo=0",
         modelCacheEntries);
 }
+
 bool g_skinModeEnabled = false;
 bool g_skinNickMode = true;
 bool g_skinLocalPreferSelected = false;
@@ -629,7 +518,9 @@ static void ReadSectionFromIni(WeaponCfg& c, const char* section, const OrcIniDo
     auto F = [&](const char* key, float def) -> float {
         const std::string s = doc.GetString(section, key, "");
         if (s.empty()) return def;
-        return static_cast<float>(atof(s.c_str()));
+        char* end = nullptr;
+        const float value = std::strtof(s.c_str(), &end);
+        return end != s.c_str() && std::isfinite(value) ? value : def;
     };
     c.enabled = doc.GetInt(section, "Enabled", c.enabled ? 1 : 0) != 0;
     c.boneId = doc.GetInt(section, "Bone", c.boneId);
@@ -639,7 +530,9 @@ static void ReadSectionFromIni(WeaponCfg& c, const char* section, const OrcIniDo
     c.rx = F("RotationX", c.rx / D2R) * D2R;
     c.ry = F("RotationY", c.ry / D2R) * D2R;
     c.rz = F("RotationZ", c.rz / D2R) * D2R;
-    c.scale = F("Scale", c.scale);
+    const float scale = F("Scale", c.scale);
+    if (scale > 0.0f)
+        c.scale = scale;
 }
 
 static void LoadHeldWeaponPresetFromIni(const OrcIniDocument* doc,
@@ -659,16 +552,17 @@ static void LoadHeldWeaponPresetFromIni(const OrcIniDocument* doc,
         HeldWeaponPoseCfg h1{};
         h1.scale = 1.0f;
         const WeaponCfg& wc = nameSrc[(size_t)wt];
-        if (wc.name && wc.name[0])
-            OrcReadHeldWeaponSectionFromIni(h1, *doc, wc.name);
         char secNum[32];
         _snprintf_s(secNum, _TRUNCATE, "Weapon%d", wt);
+        const bool hasAlias = wc.name && wc.name[0] && _stricmp(wc.name, secNum) != 0;
+        if (hasAlias)
+            OrcReadHeldWeaponSectionFromIni(h1, *doc, wc.name);
         OrcReadHeldWeaponSectionFromIni(h1, *doc, secNum);
         outHeld1[(size_t)wt] = h1;
 
         HeldWeaponPoseCfg h2{};
         h2.scale = 1.0f;
-        if (wc.name && wc.name[0]) {
+        if (hasAlias) {
             char sec2[64];
             _snprintf_s(sec2, _TRUNCATE, "%s2", wc.name);
             OrcReadHeldWeaponSectionFromIni(h2, *doc, sec2);
@@ -691,32 +585,28 @@ static void LoadHeldWeaponCustomPresetFromIni(const OrcIniDocument* doc,
     std::vector<std::string> sections;
     doc->GetAllSectionNames(sections);
     for (const std::string& sec : sections) {
-        if (sec.rfind("Weapon", 0) != 0)
+        if (_strnicmp(sec.c_str(), "Weapon", 6) != 0)
             continue;
-        const char* p = sec.c_str() + 6;
-        if (*p < '0' || *p > '9')
-            continue;
+        const char* first = sec.data() + 6;
+        const char* last = sec.data() + sec.size();
         int wt = 0;
-        while (*p >= '0' && *p <= '9') {
-            wt = wt * 10 + (*p - '0');
-            ++p;
-        }
-        bool secondary = false;
-        if (p[0] == '_' && p[1] == '2') {
-            secondary = true;
-            p += 2;
-        }
-        if (std::strncmp(p, ".Custom.", 8) != 0)
+        const auto [p, ec] = std::from_chars(first, last, wt);
+        if (ec != std::errc{} || wt <= 0 || static_cast<size_t>(wt) >= weaponCount)
             continue;
-        p += 8;
-        if (!*p || wt <= 0 || (size_t)wt >= weaponCount)
+        const char* suffix = p;
+        bool secondary = false;
+        if (suffix[0] == '_' && suffix[1] == '2') {
+            secondary = true;
+            suffix += 2;
+        }
+        if (_strnicmp(suffix, ".Custom.", 8) != 0 || last - suffix <= 8)
             continue;
         HeldWeaponPoseCfg cfg{};
         cfg.scale = 1.0f;
         OrcReadHeldWeaponSectionFromIni(cfg, *doc, sec.c_str());
         if (!OrcIniSectionHasAnyHeldKey(*doc, sec.c_str()))
             continue;
-        const std::string keyLower = OrcToLowerAscii(std::string(p));
+        const std::string keyLower = OrcToLowerAscii(std::string(suffix + 8));
         if (secondary)
             outHeld2[(size_t)wt][keyLower] = cfg;
         else
@@ -725,12 +615,44 @@ static void LoadHeldWeaponCustomPresetFromIni(const OrcIniDocument* doc,
 }
 
 static bool HasWeaponSection(const char* section, const OrcIniDocument& doc) {
-    if (!section || !section[0] || !doc.IsLoaded()) return false;
-    if (!doc.GetString(section, "Enabled", "").empty()) return true;
-    if (!doc.GetString(section, "Bone", "").empty()) return true;
-    if (!doc.GetString(section, "OffsetX", "").empty()) return true;
-    if (OrcIniSectionHasAnyHeldKey(doc, section)) return true;
-    return false;
+    if (!doc.SectionExists(section))
+        return false;
+    static constexpr const char* keys[] = {
+        "Enabled", "Bone", "OffsetX", "OffsetY", "OffsetZ", "RotationX", "RotationY", "RotationZ", "Scale"
+    };
+    return std::any_of(std::begin(keys), std::end(keys), [&](const char* key) {
+        return doc.KeyExists(section, key);
+    });
+}
+
+static void ReadWeaponBodySections(const OrcIniDocument& doc, int wt, WeaponCfg& primary, WeaponCfg& secondary) {
+    char numeric[32];
+    _snprintf_s(numeric, _TRUNCATE, "Weapon%d", wt);
+    const bool hasAlias = primary.name && primary.name[0] && _stricmp(primary.name, numeric) != 0;
+    if (hasAlias && HasWeaponSection(primary.name, doc))
+        ReadSectionFromIni(primary, primary.name, doc);
+    if (HasWeaponSection(numeric, doc)) {
+        if ((!primary.name || !primary.name[0]) && doc.GetInt(numeric, "Bone", 0) != 0)
+            primary.enabled = true;
+        ReadSectionFromIni(primary, numeric, doc);
+    }
+
+    bool hasExplicitSecondaryEnabled = false;
+    const auto readSecondary = [&](const char* section) {
+        if (!HasWeaponSection(section, doc))
+            return;
+        hasExplicitSecondaryEnabled |= doc.KeyExists(section, "Enabled");
+        if (!hasExplicitSecondaryEnabled && doc.GetInt(section, "Bone", 0) != 0)
+            secondary.enabled = true;
+        ReadSectionFromIni(secondary, section, doc);
+    };
+    if (hasAlias) {
+        char alias[96];
+        _snprintf_s(alias, _TRUNCATE, "%s2", primary.name);
+        readSecondary(alias);
+    }
+    _snprintf_s(numeric, _TRUNCATE, "Weapon%d_2", wt);
+    readSecondary(numeric);
 }
 
 static float ClampConfigFloat(float value, float minValue, float maxValue, float fallback) {
@@ -792,13 +714,20 @@ const char* VkToString(int vk) {
     default: break;
     }
     static char buf[16];
-    _snprintf_s(buf, _TRUNCATE, "%d", vk);
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+        _snprintf_s(buf, _TRUNCATE, "%c", vk);
+    else
+        _snprintf_s(buf, _TRUNCATE, "%02d", vk);
     return buf;
 }
 
-static void NormalizeCommand() {
-    if (g_toggleCommand.empty()) g_toggleCommand = "/orcoutfit";
-    if (g_toggleCommand[0] != '/') g_toggleCommand.insert(g_toggleCommand.begin(), '/');
+void OrcSetToggleCommand(std::string command) {
+    if (command.empty() || command == "/")
+        command = "/orcoutfit";
+    if (command[0] != '/')
+        command.insert(command.begin(), '/');
+    g_toggleCommand = std::move(command);
+    samp_bridge::SetToggleCommand(g_toggleCommand.c_str());
 }
 
 static int ParseRandomPickMode(const char* text) {
@@ -826,11 +755,23 @@ void RefreshActivationRouting() {
     overlay::SetHotkeyEnabled(hotkeyAllowed);
 }
 
-void LoadConfig() {
-    SetupDefaults();
+static bool FlushPendingMainIniSaveForce();
+
+OrcMainIniLoadResult LoadConfig() {
+    if (!FlushPendingMainIniSaveForce())
+        return OrcMainIniLoadResult::SaveBlocked;
 
     OrcIniDocument nextDoc;
-    (void)nextDoc.LoadFromFile(g_iniPath);
+    if (!nextDoc.LoadFromFile(g_iniPath)) {
+        const DWORD attributes = GetFileAttributesA(g_iniPath);
+        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            OrcLogError("LoadConfig: cannot read %s", g_iniPath);
+            return OrcMainIniLoadResult::ReadFailed;
+        }
+    }
+
+    SetupDefaults();
     const OrcIniDocument& ini = nextDoc;
 
     const bool v_enabled = ini.GetInt("Main", "Enabled", 1) != 0;
@@ -900,39 +841,8 @@ void LoadConfig() {
     std::vector<WeaponCfg> nextCfg = g_cfg;
     std::vector<WeaponCfg> nextCfg2 = g_cfg2;
     for (int wt : g_availableWeaponTypes) {
-        if (wt <= 0 || wt >= (int)nextCfg.size()) continue;
-        auto& c = nextCfg[wt];
-        if (c.name && c.name[0] && HasWeaponSection(c.name, ini))
-            ReadSectionFromIni(c, c.name, ini);
-        // Fallback для кастомного оружия: секция [WeaponNN].
-        char sec[32];
-        _snprintf_s(sec, _TRUNCATE, "Weapon%d", wt);
-        if (HasWeaponSection(sec, ini)) {
-            if (!c.name || !c.name[0]) {
-                c.scale = 1.0f;
-                c.enabled = true;
-            }
-            ReadSectionFromIni(c, sec, ini);
-        }
-    }
-    // Secondary configs: [<Name>2] and [WeaponNN_2]
-    for (int wt : g_availableWeaponTypes) {
-        if (wt <= 0 || wt >= (int)nextCfg2.size()) continue;
-        auto& c = nextCfg2[wt];
-        if (wt < (int)nextCfg.size() && nextCfg[wt].name && nextCfg[wt].name[0]) {
-            char sec2[64];
-            _snprintf_s(sec2, _TRUNCATE, "%s2", nextCfg[wt].name);
-            if (HasWeaponSection(sec2, ini)) {
-                c.enabled = true;
-                ReadSectionFromIni(c, sec2, ini);
-            }
-        }
-        char sec2num[32];
-        _snprintf_s(sec2num, _TRUNCATE, "Weapon%d_2", wt);
-        if (HasWeaponSection(sec2num, ini)) {
-            c.enabled = true;
-            ReadSectionFromIni(c, sec2num, ini);
-        }
+        if (wt > 0 && wt < (int)nextCfg.size() && wt < (int)nextCfg2.size())
+            ReadWeaponBodySections(ini, wt, nextCfg[wt], nextCfg2[wt]);
     }
 
     const bool v_skinRandomFromPools = ini.GetInt("SkinMode", "RandomFromPools", 0) != 0;
@@ -971,8 +881,7 @@ void LoadConfig() {
     g_uiFontSize = v_uiFontSize;
     g_orcUiLanguage = v_orcUiLanguage;
     g_activationVk = v_activationVk;
-    g_toggleCommand = std::move(v_toggleCommand);
-    NormalizeCommand();
+    OrcSetToggleCommand(std::move(v_toggleCommand));
     g_weaponReplacementEnabled = v_weaponReplacementEnabled;
     g_weaponReplacementOnBody = v_weaponReplacementOnBody;
     g_weaponReplacementInHands = v_weaponReplacementInHands;
@@ -1012,6 +921,7 @@ void LoadConfig() {
     OrcLogInfo("LoadConfig: %s", g_iniPath);
     OrcWeaponsUiInvalidateCaches();
     // Weapon types are discovered in SetupDefaults (InitWeaponTypesAndStorage).
+    return OrcMainIniLoadResult::Loaded;
 }
 
 static void AddIniValue(std::vector<OrcIniValue>& values, const char* section, const char* key, const char* value) {
@@ -1172,99 +1082,58 @@ static void SaveDefaultConfig() {
     fclose(f);
 }
 
-static bool s_mainIniSavePending = false;
+static OrcMainIniSaveStatus s_mainIniSaveStatus = OrcMainIniSaveStatus::Idle;
 static DWORD s_mainIniSaveFlushAtMs = 0;
 static constexpr DWORD kMainIniSaveDebounceMs = 450u;
+static constexpr DWORD kMainIniSaveRetryMs = 3000u;
 
-static void SaveMainIniWriteNow() {
+OrcMainIniSaveStatus OrcGetMainIniSaveStatus() {
+    return s_mainIniSaveStatus;
+}
+
+void SaveMainIni() {
+    s_mainIniSaveFlushAtMs = GetTickCount() + kMainIniSaveDebounceMs;
+    if (s_mainIniSaveStatus == OrcMainIniSaveStatus::Idle)
+        s_mainIniSaveStatus = OrcMainIniSaveStatus::Pending;
+}
+
+static bool FlushPendingMainIniSaveForce() {
+    if (s_mainIniSaveStatus == OrcMainIniSaveStatus::Idle)
+        return true;
+
     std::vector<OrcIniValue> values;
     AppendMainIniValues(values);
     if (!OrcIniWriteValues(g_iniPath, "; OrcOutFit configuration.\n\n", values)) {
-        OrcLogError("SaveMainIni: cannot write %s", g_iniPath);
-        return;
+        if (s_mainIniSaveStatus != OrcMainIniSaveStatus::Error)
+            OrcLogError("SaveMainIni: cannot write %s; retrying", g_iniPath);
+        s_mainIniSaveStatus = OrcMainIniSaveStatus::Error;
+        s_mainIniSaveFlushAtMs = GetTickCount() + kMainIniSaveRetryMs;
+        return false;
     }
+
+    s_mainIniSaveStatus = OrcMainIniSaveStatus::Idle;
     if (g_mainIniDoc.LoadFromFile(g_iniPath)) {
         OrcWeaponAudioConfigApplyFromMainIni(g_mainIniDoc);
         OrcLogReloadFromIniDocument(g_iniPath, g_mainIniDoc);
     }
-}
-
-void SaveMainIni() {
-    const DWORD now = GetTickCount();
-    s_mainIniSaveFlushAtMs = now + kMainIniSaveDebounceMs;
-    s_mainIniSavePending = true;
+    OrcLogInfo("SaveMainIni: wrote %s", g_iniPath);
+    return true;
 }
 
 static void FlushPendingMainIniSave() {
-    if (!s_mainIniSavePending)
-        return;
-    if ((LONG)(GetTickCount() - (LONG)s_mainIniSaveFlushAtMs) < 0)
-        return;
-    s_mainIniSavePending = false;
-    SaveMainIniWriteNow();
-}
-
-static void FlushPendingMainIniSaveForce() {
-    if (!s_mainIniSavePending)
-        return;
-    s_mainIniSavePending = false;
-    SaveMainIniWriteNow();
+    if (s_mainIniSaveStatus != OrcMainIniSaveStatus::Idle &&
+        static_cast<LONG>(GetTickCount() - s_mainIniSaveFlushAtMs) >= 0)
+        FlushPendingMainIniSaveForce();
 }
 
 
-static bool LoadWeaponOverridesFromIni(const OrcIniDocument& doc, std::vector<WeaponCfg>* outCfg) {
-    if (!outCfg || !doc.IsLoaded())
-        return false;
-    *outCfg = g_cfg;
-    bool any = false;
-    for (int i = 0; i < (int)outCfg->size(); i++) {
-        auto& c = (*outCfg)[i];
-        if (c.name && c.name[0])
-            ReadSectionFromIni(c, c.name, doc);
-        char sec[32];
-        _snprintf_s(sec, _TRUNCATE, "Weapon%d", i);
-        if (doc.GetInt(sec, "Bone", 0) != 0) {
-            if (!c.name || !c.name[0]) {
-                c.scale = 1.0f;
-                c.enabled = true;
-            }
-            ReadSectionFromIni(c, sec, doc);
-            any = true;
-        }
-    }
-    return any;
-}
-
-static bool LoadWeaponOverridesFromIni2(const OrcIniDocument& doc,
-                                       std::vector<WeaponCfg>* outCfg,
-                                       std::vector<WeaponCfg>* outCfg2) {
-    if (!outCfg || !outCfg2)
-        return false;
-    const bool any1 = LoadWeaponOverridesFromIni(doc, outCfg);
-    *outCfg2 = g_cfg2;
+static void LoadWeaponOverridesFromIni(const OrcIniDocument& doc,
+                                       std::vector<WeaponCfg>& primary, std::vector<WeaponCfg>& secondary) {
     if (!doc.IsLoaded())
-        return any1;
-    bool any2 = false;
-    for (int i = 0; i < (int)outCfg2->size(); i++) {
-        auto& c = (*outCfg2)[i];
-        if (g_cfg.size() > (size_t)i && g_cfg[i].name && g_cfg[i].name[0]) {
-            char sec2[64];
-            _snprintf_s(sec2, _TRUNCATE, "%s2", g_cfg[i].name);
-            if (doc.GetInt(sec2, "Bone", 0) != 0) {
-                c.enabled = true;
-                ReadSectionFromIni(c, sec2, doc);
-                any2 = true;
-            }
-        }
-        char sec[20];
-        _snprintf_s(sec, _TRUNCATE, "Weapon%d_2", i);
-        if (doc.GetInt(sec, "Bone", 0) != 0) {
-            c.enabled = true;
-            ReadSectionFromIni(c, sec, doc);
-            any2 = true;
-        }
-    }
-    return any1 || any2;
+        return;
+    const auto count = std::min(primary.size(), secondary.size());
+    for (int wt = 1; wt < (int)count; ++wt)
+        ReadWeaponBodySections(doc, wt, primary[wt], secondary[wt]);
 }
 
 void OrcBuildWeaponSkinPresetFromIniDocument(
@@ -1285,7 +1154,7 @@ void OrcBuildWeaponSkinPresetFromIniDocument(
         LoadHeldWeaponPresetFromIni(nullptr, outH1, outH2, outW1);
         return;
     }
-    (void)LoadWeaponOverridesFromIni2(doc, &outW1, &outW2);
+    LoadWeaponOverridesFromIni(doc, outW1, outW2);
     LoadHeldWeaponPresetFromIni(&doc, outH1, outH2, outW1);
     if (outCustomH1 && outCustomH2)
         LoadHeldWeaponCustomPresetFromIni(&doc, *outCustomH1, *outCustomH2, outW1.size());
@@ -1319,7 +1188,7 @@ void OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, s
         }
         return;
     }
-    LoadWeaponOverridesFromIni2(*presetDoc, &w1, &w2);
+    LoadWeaponOverridesFromIni(*presetDoc, w1, w2);
     if (outHeld1 || outHeld2) {
         std::vector<HeldWeaponPoseCfg> h1, h2;
         LoadHeldWeaponPresetFromIni(presetDoc, h1, h2, w1);
@@ -1330,33 +1199,21 @@ void OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, s
         LoadHeldWeaponCustomPresetFromIni(presetDoc, *outHeldCustom1, *outHeldCustom2, w1.size());
 }
 
-static std::unordered_map<std::string, std::vector<WeaponCfg>> g_weaponSkinOv1;
-static std::unordered_map<std::string, std::vector<WeaponCfg>> g_weaponSkinOv2;
-static std::unordered_map<std::string, std::vector<HeldWeaponPoseCfg>> g_weaponSkinHeldOv1;
-static std::unordered_map<std::string, std::vector<HeldWeaponPoseCfg>> g_weaponSkinHeldOv2;
-static std::unordered_map<std::string, HeldWeaponCustomOverridesByWeapon> g_weaponSkinHeldCustomOv1;
-static std::unordered_map<std::string, HeldWeaponCustomOverridesByWeapon> g_weaponSkinHeldCustomOv2;
-
-struct WeaponSkinIniPathCacheEntry {
-    bool found = false;
-    std::string path;
+struct WeaponSkinPresetState {
+    uint64_t writeTicks = 0;
+    DWORD lastPollMs = 0;
+    bool readFailed = false;
+    std::vector<WeaponCfg> primary;
+    std::vector<WeaponCfg> secondary;
+    std::vector<HeldWeaponPoseCfg> heldPrimary;
+    std::vector<HeldWeaponPoseCfg> heldSecondary;
+    HeldWeaponCustomOverridesByWeapon customPrimary;
+    HeldWeaponCustomOverridesByWeapon customSecondary;
 };
 
-static std::unordered_map<std::string, WeaponSkinIniPathCacheEntry> g_weaponSkinIniPathCache;
-/// Время последней записи INI при загрузке в `g_weaponSkin*Ov*` (для перечитывания после правок на диске).
-static std::unordered_map<std::string, uint64_t> g_weaponSkinIniLoadedWriteTime;
-/// Снижает `GetFileAttributesEx` на горячем пути `GetHeldPoseForPed` / `GetWeaponCfgForPed`.
-static std::unordered_map<std::string, DWORD> g_weaponSkinIniMtimeLastPollMs;
+static std::unordered_map<std::string, WeaponSkinPresetState> g_weaponSkinPresets;
+static std::unordered_map<std::string, std::string> g_weaponSkinIniPaths;
 static constexpr DWORD kWeaponSkinIniMtimePollIntervalMs = 750u;
-
-static uint64_t OrcWeaponSkinIniLastWriteTicks(const char* iniPath) {
-    if (!iniPath || !iniPath[0])
-        return 0;
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExA(iniPath, GetFileExInfoStandard, &fad))
-        return 0;
-    return (uint64_t)fad.ftLastWriteTime.dwLowDateTime | ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32);
-}
 
 /// Выбранный в UI `Weapons\<picker>.ini` тот же файл, что и у ped (`lookup` / сырой DFF), даже при рассинхроне строк
 /// (`SkinAlwaysSelected` → «orc», `LoadPedObject` → «TRUTH»).
@@ -1393,25 +1250,19 @@ bool OrcWeaponUiLivePreviewMatchesPedWeaponsIni(CPed* ped) {
     return OrcWeaponUiPickerMatchesPedWeaponsIni(ped, g_livePreviewHeldSkinDff.c_str());
 }
 
-// Отложенный прогрев `g_weaponSkinOv*` / Held — тот же парсинг `Weapons\<skin>.ini`, что на первом `GetWeaponCfgForPed`
-// после выдачи оружия; UI уже грузит пресет в свои буферы, рантайм-кеш раньше оставался холодным.
+// Начать фоновое чтение локального пресета до первого появления оружия.
 static constexpr int kWeaponSkinRuntimePrewarmDelayFrames = 12;
 static int s_weaponSkinRuntimePrewarmFramesLeft = -1;
 static DWORD s_runtimePrewarmPhaseStartedTick = 0;
+static DWORD s_runtimePrewarmLastPoll = 0;
 
 void InvalidatePerSkinWeaponCache() {
     OrcWeaponSkinPresetInvalidateAsyncState();
-    g_weaponSkinOv1.clear();
-    g_weaponSkinOv2.clear();
-    g_weaponSkinHeldOv1.clear();
-    g_weaponSkinHeldOv2.clear();
-    g_weaponSkinHeldCustomOv1.clear();
-    g_weaponSkinHeldCustomOv2.clear();
-    g_weaponSkinIniPathCache.clear();
-    g_weaponSkinIniLoadedWriteTime.clear();
-    g_weaponSkinIniMtimeLastPollMs.clear();
+    g_weaponSkinPresets.clear();
+    g_weaponSkinIniPaths.clear();
     s_weaponSkinRuntimePrewarmFramesLeft = kWeaponSkinRuntimePrewarmDelayFrames;
     s_runtimePrewarmPhaseStartedTick = 0;
+    s_runtimePrewarmLastPoll = 0;
 }
 
 std::string GetPedStdSkinDffName(CPed* ped) {
@@ -1459,50 +1310,31 @@ std::string GetWeaponSkinIniLookupName(CPed* ped) {
 }
 
 bool ResolveWeaponsIniForSkinDff(const char* skinDffName, char* outPath, size_t outPathChars) {
-    if (!skinDffName || !skinDffName[0] || !outPath || outPathChars == 0) return false;
+    if (!skinDffName || !skinDffName[0] || !outPath || outPathChars == 0)
+        return false;
     outPath[0] = 0;
-    const std::string want = OrcToLowerAscii(std::string(skinDffName));
-    auto cached = g_weaponSkinIniPathCache.find(want);
-    if (cached != g_weaponSkinIniPathCache.end()) {
-        if (!cached->second.found)
-            return false;
-        _snprintf_s(outPath, outPathChars, _TRUNCATE, "%s", cached->second.path.c_str());
-        return outPath[0] != 0;
-    }
-
-    DWORD da = GetFileAttributesA(g_gameWeaponsDir);
-    if (da == INVALID_FILE_ATTRIBUTES || !(da & FILE_ATTRIBUTE_DIRECTORY)) {
-        g_weaponSkinIniPathCache[want] = WeaponSkinIniPathCacheEntry{};
+    if (std::strpbrk(skinDffName, "\\/:*?\"<>|"))
         return false;
-    }
 
-    std::string mask = OrcJoinPath(std::string(g_gameWeaponsDir), "*.ini");
-    WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA(mask.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        g_weaponSkinIniPathCache[want] = WeaponSkinIniPathCacheEntry{};
-        return false;
-    }
-    bool ok = false;
-    std::string foundPath;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::string fname = fd.cFileName;
-        if (OrcLowerExt(fname) != ".ini") continue;
-        if (OrcToLowerAscii(OrcBaseNameNoExt(fname)) == want) {
-            foundPath = OrcJoinPath(std::string(g_gameWeaponsDir), fname);
-            _snprintf_s(outPath, outPathChars, _TRUNCATE, "%s", foundPath.c_str());
-            ok = true;
-            break;
+    const std::string key = OrcToLowerAscii(skinDffName);
+    auto [entry, inserted] = g_weaponSkinIniPaths.try_emplace(key);
+    if (inserted) {
+        const std::string filename = std::string(skinDffName) + ".ini";
+        const std::string path = OrcJoinPath(g_gameWeaponsDir, filename);
+        WIN32_FIND_DATAA data{};
+        const HANDLE found = FindFirstFileA(path.c_str(), &data);
+        if (found != INVALID_HANDLE_VALUE) {
+            FindClose(found);
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _stricmp(data.cFileName, filename.c_str()) == 0)
+                entry->second = OrcJoinPath(g_gameWeaponsDir, data.cFileName);
+        } else {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                OrcLogError("weapon skin preset: cannot resolve %s (error %lu)", path.c_str(), error);
+            }
         }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-
-    WeaponSkinIniPathCacheEntry entry{};
-    entry.found = ok;
-    if (ok) entry.path = foundPath;
-    g_weaponSkinIniPathCache[want] = std::move(entry);
-    return ok;
+    }
+    return !entry->second.empty() && _snprintf_s(outPath, outPathChars, _TRUNCATE, "%s", entry->second.c_str()) >= 0;
 }
 
 bool ResolveWeaponsPresetIniForPed(CPed* ped, char* outPath, size_t outPathChars, std::string* outKeyLower) {
@@ -1512,117 +1344,54 @@ bool ResolveWeaponsPresetIniForPed(CPed* ped, char* outPath, size_t outPathChars
     if (outKeyLower)
         outKeyLower->clear();
 
-    const std::string raw = GetPedStdSkinDffName(ped);
-    const std::string sel = GetWeaponSkinIniLookupName(ped);
-
-    auto tryName = [&](const char* name) -> bool {
-        if (!name || !name[0])
+    const auto tryName = [&](const std::string& name) {
+        if (name.empty() || !ResolveWeaponsIniForSkinDff(name.c_str(), outPath, outPathChars))
             return false;
-        return ResolveWeaponsIniForSkinDff(name, outPath, outPathChars) && outPath[0];
+        if (outKeyLower)
+            *outKeyLower = OrcToLowerAscii(name);
+        return true;
     };
-
-    // Приоритет DFF из LoadPedObject: иначе при `SkinLocalPreferSelected` берётся только orc.ini, а правки в TRUTH.ini
-    // (и live preview по пути TRUTH) перестают совпадать с рантаймом после закрытия ImGui.
-    if (!raw.empty() && tryName(raw.c_str())) {
-        if (outKeyLower)
-            *outKeyLower = OrcToLowerAscii(OrcBaseNameNoExt(std::string(outPath)));
+    const std::string raw = GetPedStdSkinDffName(ped);
+    if (tryName(raw))
         return true;
-    }
-    if (!sel.empty() && tryName(sel.c_str())) {
-        if (outKeyLower)
-            *outKeyLower = OrcToLowerAscii(OrcBaseNameNoExt(std::string(outPath)));
-        return true;
-    }
-    return false;
+    const std::string selected = GetWeaponSkinIniLookupName(ped);
+    return _stricmp(raw.c_str(), selected.c_str()) != 0 && tryName(selected);
 }
 
-static void EnsureWeaponSkinOverrideLoaded(const std::string& skinKeyLower, const char* iniPath) {
-    if (skinKeyLower.empty() || !iniPath || !iniPath[0]) return;
-
-    // Парс пресета идёт в воркере; готовый результат попадает в `g_completed` до `drawingEvent`.
-    // RWCB может вызвать `GetHeldPoseForPed` раньше — без drain здесь `LoadInFlightForKey`
-    // блокирует Ensure, а карты custom held ещё пусты → кадр без оффсета и неверная точка FX.
-    OrcWeaponSkinPresetDrainCompletedLoads();
-
-    const bool cached = g_weaponSkinOv1.find(skinKeyLower) != g_weaponSkinOv1.end();
-
-    if (cached) {
-        const DWORD now = GetTickCount();
-        auto pollIt = g_weaponSkinIniMtimeLastPollMs.find(skinKeyLower);
-        if (pollIt != g_weaponSkinIniMtimeLastPollMs.end() &&
-            (DWORD)(now - pollIt->second) < kWeaponSkinIniMtimePollIntervalMs)
-            return;
-        g_weaponSkinIniMtimeLastPollMs[skinKeyLower] = now;
-
-        const uint64_t wtime = OrcWeaponSkinIniLastWriteTicks(iniPath);
-        if (wtime == 0)
-            return;
-        auto itWt = g_weaponSkinIniLoadedWriteTime.find(skinKeyLower);
-        if (itWt != g_weaponSkinIniLoadedWriteTime.end() && itWt->second == wtime)
-            return;
-        // Keep previous snapshot until async reload is completed.
-        // This avoids transient fallback/no-pose windows right after Save/mtime change.
-    } else {
-        g_weaponSkinIniMtimeLastPollMs[skinKeyLower] = GetTickCount();
+static const WeaponSkinPresetState* GetWeaponSkinPreset(const std::string& key, const char* iniPath) {
+    auto [entry, inserted] = g_weaponSkinPresets.try_emplace(key);
+    auto& preset = entry->second;
+    const DWORD now = GetTickCount();
+    if (inserted || now - preset.lastPollMs >= kWeaponSkinIniMtimePollIntervalMs) {
+        preset.lastPollMs = now;
+        OrcWeaponSkinPresetEnqueueLoad(key, iniPath, preset.writeTicks);
     }
-
-    if (!OrcFileExistsA(iniPath)) {
-        std::vector<WeaponCfg> a = g_cfg;
-        std::vector<WeaponCfg> b = g_cfg2;
-        std::vector<HeldWeaponPoseCfg> h1, h2;
-        HeldWeaponCustomOverridesByWeapon ch1, ch2;
-        LoadHeldWeaponPresetFromIni(nullptr, h1, h2, a);
-        g_weaponSkinOv1[skinKeyLower] = std::move(a);
-        g_weaponSkinOv2[skinKeyLower] = std::move(b);
-        g_weaponSkinHeldOv1[skinKeyLower] = std::move(h1);
-        g_weaponSkinHeldOv2[skinKeyLower] = std::move(h2);
-        g_weaponSkinHeldCustomOv1[skinKeyLower] = std::move(ch1);
-        g_weaponSkinHeldCustomOv2[skinKeyLower] = std::move(ch2);
-        return;
-    }
-
-    // Пока async только в `g_pending`, старый Ensure выходил по `LoadInFlightForKey` и RWCB видел пустые
-    // `g_weaponSkinHeld*` → `no base held section` / один кадр без custom held (орcoutfit ~701).
-    if (g_weaponSkinOv1.find(skinKeyLower) == g_weaponSkinOv1.end()) {
-        std::vector<WeaponCfg> w1 = g_cfg;
-        std::vector<WeaponCfg> w2 = g_cfg2;
-        std::vector<HeldWeaponPoseCfg> h1, h2;
-        HeldWeaponCustomOverridesByWeapon ch1, ch2;
-        const OrcIniDocument* presetDoc = OrcIniCacheGet(iniPath);
-        OrcIniDocument emptyDoc;
-        const OrcIniDocument& docUse = (presetDoc && presetDoc->IsLoaded()) ? *presetDoc : emptyDoc;
-        OrcBuildWeaponSkinPresetFromIniDocument(docUse, g_cfg, g_cfg2, w1, w2, h1, h2, &ch1, &ch2);
-        g_weaponSkinOv1[skinKeyLower] = std::move(w1);
-        g_weaponSkinOv2[skinKeyLower] = std::move(w2);
-        g_weaponSkinHeldOv1[skinKeyLower] = std::move(h1);
-        g_weaponSkinHeldOv2[skinKeyLower] = std::move(h2);
-        g_weaponSkinHeldCustomOv1[skinKeyLower] = std::move(ch1);
-        g_weaponSkinHeldCustomOv2[skinKeyLower] = std::move(ch2);
-        const uint64_t wtimeSnap = OrcWeaponSkinIniLastWriteTicks(iniPath);
-        if (wtimeSnap != 0)
-            g_weaponSkinIniLoadedWriteTime[skinKeyLower] = wtimeSnap;
-        return;
-    }
-
-    if (OrcWeaponSkinPresetLoadInFlightForKey(skinKeyLower))
-        return;
-
-    OrcWeaponSkinPresetEnqueueLoad(skinKeyLower, std::string(iniPath), g_cfg, g_cfg2);
+    return preset.writeTicks != 0 ? &preset : nullptr;
 }
 
 void OrcWeaponSkinPresetDrainCompletedLoads() {
-    OrcWeaponSkinPresetLoaded L;
-    while (OrcWeaponSkinPresetTryPopCompleted(L)) {
-        if (L.enqueueEpoch != OrcWeaponSkinPresetGetInvalidateEpoch())
+    OrcWeaponSkinPresetLoaded result;
+    while (OrcWeaponSkinPresetTryPopCompleted(result)) {
+        auto entry = g_weaponSkinPresets.find(result.skinKey);
+        if (entry == g_weaponSkinPresets.end())
             continue;
-        g_weaponSkinOv1[L.skinKey] = std::move(L.w1);
-        g_weaponSkinOv2[L.skinKey] = std::move(L.w2);
-        g_weaponSkinHeldOv1[L.skinKey] = std::move(L.h1);
-        g_weaponSkinHeldOv2[L.skinKey] = std::move(L.h2);
-        g_weaponSkinHeldCustomOv1[L.skinKey] = std::move(L.ch1);
-        g_weaponSkinHeldCustomOv2[L.skinKey] = std::move(L.ch2);
-        if (L.writeTicks != 0)
-            g_weaponSkinIniLoadedWriteTime[L.skinKey] = L.writeTicks;
+        if (result.status == OrcWeaponSkinPresetLoadStatus::Missing) {
+            g_weaponSkinIniPaths.erase(result.skinKey);
+            g_weaponSkinPresets.erase(entry);
+            continue;
+        }
+        auto& preset = entry->second;
+        if (result.status == OrcWeaponSkinPresetLoadStatus::Unreadable) {
+            if (!preset.readFailed)
+                OrcLogError("weapon skin preset: cannot read %s.ini; retrying", result.skinKey.c_str());
+            preset.readFailed = true;
+            continue;
+        }
+        OrcBuildWeaponSkinPresetFromIniDocument(result.doc, g_cfg, g_cfg2, preset.primary, preset.secondary,
+            preset.heldPrimary, preset.heldSecondary, &preset.customPrimary, &preset.customSecondary);
+        preset.writeTicks = result.writeTicks;
+        preset.readFailed = false;
+        OrcLogInfo("weapon skin preset: applied %s.ini", result.skinKey.c_str());
     }
 }
 
@@ -1640,7 +1409,11 @@ static void OrcWeaponSkinRuntimeCachesPrewarmOnIdle() {
     if (s_runtimePrewarmPhaseStartedTick == 0)
         s_runtimePrewarmPhaseStartedTick = GetTickCount();
 
-    const DWORD phaseElapsed = GetTickCount() - s_runtimePrewarmPhaseStartedTick;
+    const DWORD now = GetTickCount();
+    if (s_runtimePrewarmLastPoll && now - s_runtimePrewarmLastPoll < kWeaponSkinIniMtimePollIntervalMs)
+        return;
+    s_runtimePrewarmLastPoll = now;
+    const DWORD phaseElapsed = now - s_runtimePrewarmPhaseStartedTick;
 
     CPlayerPed* ped = FindPlayerPed(0);
     if (!ped) {
@@ -1672,24 +1445,14 @@ static void OrcWeaponSkinRuntimeCachesPrewarmOnIdle() {
         return;
     }
 
-    LARGE_INTEGER fq{};
-    LARGE_INTEGER t0{};
-    LARGE_INTEGER t1{};
-    QueryPerformanceFrequency(&fq);
-    QueryPerformanceCounter(&t0);
-    EnsureWeaponSkinOverrideLoaded(presetKey, wpath);
-    OrcWeaponSkinPresetDrainCompletedLoads();
-    QueryPerformanceCounter(&t1);
-    const double parseMs =
-        fq.QuadPart ? (t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(fq.QuadPart) : 0.0;
-    if (parseMs >= 8.0)
-        OrcLogInfo("weapon skin runtime: prewarmed ini=%s key=%s parseMs=%.1f", wpath, presetKey.c_str(), parseMs);
+    (void)GetWeaponSkinPreset(presetKey, wpath);
     s_weaponSkinRuntimePrewarmFramesLeft = -1;
     s_runtimePrewarmPhaseStartedTick = 0;
 }
 
 const WeaponCfg& GetWeaponCfgForPed(CPed* ped, int wt) {
-    if (!ped || wt < 0 || wt >= (int)g_cfg.size()) return g_cfg[0];
+    static const WeaponCfg fallback{};
+    if (!ped || wt < 0 || wt >= (int)g_cfg.size()) return fallback;
     if (g_livePreviewWeaponsActive &&
         OrcWeaponUiPickerMatchesPedWeaponsIni(ped, g_livePreviewWeaponSkinDff.c_str()) &&
         wt < (int)g_livePreviewWeapon1.size()) {
@@ -1699,14 +1462,13 @@ const WeaponCfg& GetWeaponCfgForPed(CPed* ped, int wt) {
     std::string presetKey;
     if (!ResolveWeaponsPresetIniForPed(ped, wpath, sizeof(wpath), &presetKey))
         return g_cfg[wt];
-    EnsureWeaponSkinOverrideLoaded(presetKey, wpath);
-    auto it = g_weaponSkinOv1.find(presetKey);
-    if (it == g_weaponSkinOv1.end() || wt >= (int)it->second.size()) return g_cfg[wt];
-    return it->second[wt];
+    const auto* preset = GetWeaponSkinPreset(presetKey, wpath);
+    return preset && wt < (int)preset->primary.size() ? preset->primary[wt] : g_cfg[wt];
 }
 
 const WeaponCfg& GetWeaponCfg2ForPed(CPed* ped, int wt) {
-    if (!ped || wt < 0 || wt >= (int)g_cfg2.size()) return g_cfg2[0];
+    static const WeaponCfg fallback{};
+    if (!ped || wt < 0 || wt >= (int)g_cfg2.size()) return fallback;
     if (g_livePreviewWeaponsActive &&
         OrcWeaponUiPickerMatchesPedWeaponsIni(ped, g_livePreviewWeaponSkinDff.c_str()) &&
         wt < (int)g_livePreviewWeapon2.size()) {
@@ -1716,18 +1478,14 @@ const WeaponCfg& GetWeaponCfg2ForPed(CPed* ped, int wt) {
     std::string presetKey;
     if (!ResolveWeaponsPresetIniForPed(ped, wpath, sizeof(wpath), &presetKey))
         return g_cfg2[wt];
-    EnsureWeaponSkinOverrideLoaded(presetKey, wpath);
-    auto it = g_weaponSkinOv2.find(presetKey);
-    if (it == g_weaponSkinOv2.end() || wt >= (int)it->second.size()) return g_cfg2[wt];
-    return it->second[wt];
+    const auto* preset = GetWeaponSkinPreset(presetKey, wpath);
+    return preset && wt < (int)preset->secondary.size() ? preset->secondary[wt] : g_cfg2[wt];
 }
 
-static HeldWeaponPoseCfg g_heldPoseFallback{};
+static const HeldWeaponPoseCfg g_heldPoseFallback{};
 
 const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
     const std::string* drawKey) {
-    g_heldPoseFallback = HeldWeaponPoseCfg{};
-    g_heldPoseFallback.scale = 1.0f;
     if (!ped || wt < 0 || wt >= (int)g_cfg.size())
         return g_heldPoseFallback;
     const auto logPoseDecision = [&](int logId, const char* source, const char* detail, const char* replKey, const HeldWeaponPoseCfg* pose) {
@@ -1751,6 +1509,8 @@ const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
     }
     const std::string& activeReplKeyLower = *drawKey;
     if (g_livePreviewHeldActive &&
+        wt == g_livePreviewHeldBaseWeaponType &&
+        secondary == g_livePreviewHeldUseSecondary &&
         OrcWeaponUiPickerMatchesPedWeaponsIni(ped, g_livePreviewHeldSkinDff.c_str())) {
         const bool liveCustomForced =
             g_livePreviewHeldCustomForceActive &&
@@ -1774,9 +1534,8 @@ const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
             }
         }
         const std::vector<HeldWeaponPoseCfg>& buf = g_livePreviewHeldUseSecondary ? g_livePreviewHeld2 : g_livePreviewHeld1;
-        // Живое превью только если в UI включена коррекция; иначе — пресет с диска (буфер с enabled=0 не должен затирать INI).
-        if (wt < (int)buf.size() && buf[(size_t)wt].enabled) {
-            logPoseDecision(972, "liveBase", "live held enabled", "", &buf[(size_t)wt]);
+        if (!g_livePreviewHeldCustomForceActive && wt < (int)buf.size()) {
+            logPoseDecision(972, "liveBase", "live held base pose", "", &buf[(size_t)wt]);
             return buf[(size_t)wt];
         }
     }
@@ -1786,44 +1545,32 @@ const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
         logPoseDecision(973, "fallback", "no preset ini", "", nullptr);
         return g_heldPoseFallback;
     }
-    EnsureWeaponSkinOverrideLoaded(presetKey, wpath);
-    const std::unordered_map<std::string, std::vector<HeldWeaponPoseCfg>>& map =
-        secondary ? g_weaponSkinHeldOv2 : g_weaponSkinHeldOv1;
-    const std::unordered_map<std::string, HeldWeaponCustomOverridesByWeapon>& customMap =
-        secondary ? g_weaponSkinHeldCustomOv2 : g_weaponSkinHeldCustomOv1;
-    if (!activeReplKeyLower.empty()) {
-        auto itCustom = customMap.find(presetKey);
-        if (itCustom != customMap.end() && wt < (int)itCustom->second.size()) {
-            auto itPose = itCustom->second[(size_t)wt].find(activeReplKeyLower);
-            if (itPose != itCustom->second[(size_t)wt].end()) {
-                if (g_heldPoseDebug && g_orcLogLevel >= OrcLogLevel::Info) {
-                    OrcLogInfoThrottled(968, 5000u,
-                        "held pose: custom match pedRef=%d wt=%d secondary=%d key=%s src=%s",
-                        CPools::GetPedRef(ped), wt, secondary ? 1 : 0, activeReplKeyLower.c_str(),
-                        "draw");
-                }
-                logPoseDecision(974, "diskCustom", "custom hit for drawn mesh",
-                    activeReplKeyLower.c_str(), &itPose->second);
-                return itPose->second;
-            }
-            if (g_heldPoseDebug && g_orcLogLevel >= OrcLogLevel::Info) {
-                OrcLogInfoThrottled(969, 5000u,
-                    "held pose: custom miss -> base fallback pedRef=%d wt=%d secondary=%d key=%s src=%s",
-                    CPools::GetPedRef(ped), wt, secondary ? 1 : 0, activeReplKeyLower.c_str(),
-                    "draw");
-            }
-        }
-    }
-    auto it = map.find(presetKey);
-    if (it == map.end() || wt >= (int)it->second.size()) {
-        logPoseDecision(975, "fallback", "no base held section", activeReplKeyLower.c_str(), nullptr);
+    const auto* preset = GetWeaponSkinPreset(presetKey, wpath);
+    if (!preset) {
+        logPoseDecision(975, "fallback", "preset pending", activeReplKeyLower.c_str(), nullptr);
         return g_heldPoseFallback;
     }
-    logPoseDecision(976, "diskBase", "base held section", activeReplKeyLower.c_str(), &it->second[(size_t)wt]);
-    return it->second[(size_t)wt];
+    const auto& custom = secondary ? preset->customSecondary : preset->customPrimary;
+    if (!activeReplKeyLower.empty() && wt < (int)custom.size()) {
+        auto pose = custom[wt].find(activeReplKeyLower);
+        if (pose != custom[wt].end()) {
+            logPoseDecision(974, "diskCustom", "custom hit for drawn mesh", activeReplKeyLower.c_str(), &pose->second);
+            return pose->second;
+        }
+    }
+    const auto& base = secondary ? preset->heldSecondary : preset->heldPrimary;
+    if (wt >= (int)base.size())
+        return g_heldPoseFallback;
+    logPoseDecision(976, "diskBase", "base held section", activeReplKeyLower.c_str(), &base[wt]);
+    return base[wt];
 }
 
-void OrcClearWeaponUiLivePreviewWhenMenuClosed() {
+void OrcClearUiLivePreview() {
+    g_livePreviewObjectActive = false;
+    g_livePreviewObjectIniPath.clear();
+    g_livePreviewObjectSkinDff.clear();
+    g_livePreviewStandardObjectActive = false;
+    g_livePreviewStandardObjectSkinDff.clear();
     g_livePreviewWeaponsActive = false;
     g_livePreviewWeaponSkinDff.clear();
     g_livePreviewWeapon1.clear();
@@ -1863,62 +1610,6 @@ static void AppendFormat(std::string& out, const char* fmt, ...) {
     _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
     va_end(ap);
     out += buf;
-}
-
-static void AppendMainIniText(std::string& out) {
-    out += "; OrcOutFit configuration.\n\n";
-    out += "[Main]\n";
-    AppendFormat(out, "Enabled=%d\n", g_enabled ? 1 : 0);
-    AppendFormat(out, "Language=%s\n", OrcLanguageId(g_orcUiLanguage));
-    AppendFormat(out, "ActivationKey=%s\n", VkToString(g_activationVk));
-    AppendFormat(out, "SampAllowActivationKey=%d\n", g_sampAllowActivationKey ? 1 : 0);
-    AppendFormat(out, "Command=%s\n", g_toggleCommand.c_str());
-    AppendFormat(out, "UiAutoScale=%d\n", g_uiAutoScale ? 1 : 0);
-    AppendFormat(out, "UiScale=%.2f\n", g_uiScale);
-    AppendFormat(out, "UiFontSize=%.0f\n\n", g_uiFontSize);
-
-    out += "[Features]\n";
-    AppendFormat(out, "RenderAllPedsWeapons=%d\n", g_renderAllPedsWeapons ? 1 : 0);
-    AppendFormat(out, "RenderAllPedsObjects=%d\n", g_renderAllPedsObjects ? 1 : 0);
-    AppendFormat(out, "RenderAllPedsRadius=%.0f\n", g_renderAllPedsRadius);
-    AppendFormat(out, "ConsiderWeaponSkills=%d\n", g_considerWeaponSkills ? 1 : 0);
-    AppendFormat(out, "CustomObjects=%d\n", g_renderCustomObjects ? 1 : 0);
-    AppendFormat(out, "StandardObjects=%d\n", g_renderStandardObjects ? 1 : 0);
-    AppendFormat(out, "WeaponReplacement=%d\n", g_weaponReplacementEnabled ? 1 : 0);
-    AppendFormat(out, "WeaponReplacementOnBody=%d\n", g_weaponReplacementOnBody ? 1 : 0);
-    AppendFormat(out, "WeaponReplacementInHands=%d\n", g_weaponReplacementInHands ? 1 : 0);
-    AppendFormat(out, "WeaponReplacementRandomIncludeVanilla=%d\n",
-        g_weaponReplacementRandomIncludeVanilla ? 1 : 0);
-    AppendFormat(out, "WeaponReplacementRandomPickMode=%s\n", RandomPickModeToIni(g_weaponReplacementRandomPickMode));
-    AppendFormat(out, "WeaponTextures=%d\n", g_weaponTexturesEnabled ? 1 : 0);
-    AppendFormat(out, "WeaponTextureNickMode=%d\n", g_weaponTextureNickMode ? 1 : 0);
-    AppendFormat(out, "WeaponTextureRandomMode=%d\n", g_weaponTextureRandomMode ? 1 : 0);
-    AppendFormat(out, "WeaponTextureRandomPickMode=%s\n", RandomPickModeToIni(g_weaponTextureRandomPickMode));
-    AppendFormat(out, "WeaponTextureStandardRemap=%d\n", g_weaponTextureStandardRemap ? 1 : 0);
-    AppendFormat(out, "WeaponHudIconFromGunsTxd=%d\n", g_weaponHudIconFromGunsTxd ? 1 : 0);
-    AppendFormat(out, "CustomWeaponSounds=%d\n", g_weaponCustomSounds ? 1 : 0);
-    AppendFormat(out, "CustomWeaponSoundGain=%.2f\n", g_weaponCustomSoundGain);
-    AppendFormat(out, "CustomWeaponSoundDistantThreshold=%.1f\n", g_weaponCustomSoundDistantThreshold);
-    AppendFormat(out, "CustomWeaponSoundMaxAlternatives=%d\n", g_weaponCustomSoundMaxAlternatives);
-    AppendFormat(out, "CustomWeaponSoundDistantGain=%.2f\n", g_weaponCustomSoundDistantGain);
-    AppendFormat(out, "SkinMode=%d\n", g_skinModeEnabled ? 1 : 0);
-    AppendFormat(out, "SkinNickMode=%d\n", g_skinNickMode ? 1 : 0);
-    AppendFormat(out, "SkinLocalPreferSelected=%d\n", g_skinLocalPreferSelected ? 1 : 0);
-    AppendFormat(out, "SkinTextureRemap=%d\n", g_skinTextureRemapEnabled ? 1 : 0);
-    AppendFormat(out, "SkinTextureRemapNickMode=%d\n", g_skinTextureRemapNickMode ? 1 : 0);
-    AppendFormat(out, "SkinTextureRemapAutoNickMode=%d\n", g_skinTextureRemapAutoNickMode ? 1 : 0);
-    AppendFormat(out, "SkinTextureRemapRandomMode=%d\n", g_skinTextureRemapRandomMode);
-    AppendFormat(out, "SkinTextureRemapPickMode=%s\n", RandomPickModeToIni(g_skinTextureRemapPickMode));
-    AppendFormat(out, "DebugLogLevel=%d\n", static_cast<int>(g_orcLogLevel));
-    AppendFormat(out, "DebugLog=%d\n\n", (g_orcLogLevel >= OrcLogLevel::Info) ? 1 : 0);
-
-    out += "[SkinMode]\n";
-    AppendFormat(out, "Selected=%s\n", g_skinSelectedName.c_str());
-    AppendFormat(out, "SelectedSource=%s\n", g_skinSelectedSource == SKIN_SELECTED_STANDARD ? "standard" : "custom");
-    AppendFormat(out, "StandardSelected=%d\n", g_standardSkinSelectedModelId);
-    AppendFormat(out, "RandomFromPools=%d\n", g_skinRandomFromPools ? 1 : 0);
-    AppendFormat(out, "SkinRandomIncludeVanilla=%d\n", g_skinRandomIncludeVanilla ? 1 : 0);
-    AppendFormat(out, "RandomPickMode=%s\n\n", RandomPickModeToIni(g_skinRandomPickMode));
 }
 
 static bool NearlyEqualCfgFloat(float a, float b) {
@@ -1986,98 +1677,97 @@ static void AppendWeaponSectionTextPartial(std::string& out, const char* section
     out += "\n";
 }
 
-static void AppendWeaponSectionText(std::string& out, const char* section, const WeaponCfg& c,
-                                   const HeldWeaponPoseCfg* held, bool writeHeld) {
-    AppendWeaponSectionTextPartial(out, section, c, held, true, writeHeld && held != nullptr);
+static void AppendWeaponBodyIniValues(std::vector<OrcIniValue>& values, const char* section, const WeaponCfg& cfg) {
+    AddIniInt(values, section, "Enabled", cfg.enabled ? 1 : 0);
+    AddIniInt(values, section, "Bone", cfg.boneId);
+    AddIniFloat(values, section, "OffsetX", cfg.x, "%.3f");
+    AddIniFloat(values, section, "OffsetY", cfg.y, "%.3f");
+    AddIniFloat(values, section, "OffsetZ", cfg.z, "%.3f");
+    AddIniFloat(values, section, "RotationX", cfg.rx / D2R, "%.2f");
+    AddIniFloat(values, section, "RotationY", cfg.ry / D2R, "%.2f");
+    AddIniFloat(values, section, "RotationZ", cfg.rz / D2R, "%.2f");
+    AddIniFloat(values, section, "Scale", cfg.scale, "%.3f");
 }
 
-void SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& w1, const std::vector<WeaponCfg>& w2,
+static bool SaveGlobalWeaponBodyPoses(const std::vector<WeaponCfg>& w1, const std::vector<WeaponCfg>& w2) {
+    std::vector<OrcIniValue> values;
+    const auto count = std::min({w1.size(), w2.size(), g_cfg.size(), g_cfg2.size()});
+    // Model names may be shared by multiple weapon types. The numeric sections
+    // are unique per type and LoadConfig reads them after the named sections.
+    for (int wt : g_availableWeaponTypes) {
+        if (wt <= 0 || static_cast<size_t>(wt) >= count)
+            continue;
+
+        char primary[32], secondary[32];
+        _snprintf_s(primary, _TRUNCATE, "Weapon%d", wt);
+        _snprintf_s(secondary, _TRUNCATE, "Weapon%d_2", wt);
+        if (!WeaponBodyMatchesRef(w1[wt], g_cfg[wt]) || HasWeaponSection(primary, g_mainIniDoc))
+            AppendWeaponBodyIniValues(values, primary, w1[wt]);
+        if (!WeaponBodyMatchesRef(w2[wt], g_cfg2[wt]) || HasWeaponSection(secondary, g_mainIniDoc))
+            AppendWeaponBodyIniValues(values, secondary, w2[wt]);
+    }
+
+    if (!OrcIniWriteValues(g_iniPath, "; OrcOutFit configuration.\n\n", values)) {
+        OrcLogError("SaveGlobalWeaponBodyPoses: cannot write %s", g_iniPath);
+        return false;
+    }
+    if (!values.empty()) {
+        g_mainIniDoc.LoadFromFile(g_iniPath);
+        OrcLogInfo("SaveGlobalWeaponBodyPoses: wrote %s", g_iniPath);
+    }
+    return true;
+}
+
+bool SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& w1, const std::vector<WeaponCfg>& w2,
                             const std::vector<HeldWeaponPoseCfg>* held1,
                             const std::vector<HeldWeaponPoseCfg>* held2,
                             const HeldWeaponCustomOverridesByWeapon* heldCustom1,
                             const HeldWeaponCustomOverridesByWeapon* heldCustom2) {
-    if (!iniPath || !iniPath[0]) return;
-    const bool isMainIni = (_stricmp(iniPath, g_iniPath) == 0);
-    const bool writeHeld = held1 && held2 && !isMainIni && held1->size() >= w1.size() && held2->size() >= w2.size();
+    if (!iniPath || !iniPath[0] || w1.size() <= 1 || w2.size() <= 1)
+        return false;
+    if (_stricmp(iniPath, g_iniPath) == 0)
+        return SaveGlobalWeaponBodyPoses(w1, w2);
+
+    const bool writeHeld = held1 && held2 && held1->size() >= w1.size() && held2->size() >= w2.size();
     const HeldWeaponPoseCfg heldRef{};
     const bool writeHeldCustom =
-        heldCustom1 && heldCustom2 && !isMainIni && heldCustom1->size() >= w1.size() && heldCustom2->size() >= w2.size();
-    const bool baselineOk =
-        !isMainIni && w1.size() <= g_cfg.size() && w2.size() <= g_cfg2.size() && w1.size() == w2.size();
-    const bool skinDiffMode = !isMainIni && baselineOk;
+        heldCustom1 && heldCustom2 && heldCustom1->size() >= w1.size() && heldCustom2->size() >= w2.size();
+    const bool skinDiffMode =
+        w1.size() <= g_cfg.size() && w2.size() <= g_cfg2.size() && w1.size() == w2.size();
 
     std::string text;
     text.reserve(8192 + (w1.size() + w2.size()) * 256);
-    if (isMainIni)
-        AppendMainIniText(text);
-    else if (skinDiffMode) {
+    if (skinDiffMode) {
         text += "; OrcOutFit weapon preset — only sections that differ from global OrcOutFit.ini (on-body weapon) "
                 "and from default held pose (Held off, scale 1.0).\n";
-        text += "; Section names match the main INI ([M4], [Weapon5], dual [M42], [Weapon5_2], Held* keys).\n\n";
-    } else
+        text += "; [WeaponN] and [WeaponN_2] store the primary and secondary poses for weapon type N.\n\n";
+    } else {
         text += "; OrcOutFit weapon preset (same section layout as OrcOutFit.ini).\n\n";
+    }
 
     bool anyWeaponSection = false;
     int diffSlotCount = 0;
 
     for (int wt = 1; wt < (int)w1.size() && wt < (int)w2.size(); wt++) {
         const WeaponCfg& c = w1[wt];
-        const HeldWeaponPoseCfg* ph1 = (writeHeld && wt < (int)held1->size()) ? &(*held1)[(size_t)wt] : nullptr;
-        char sec[96];
-        if (c.name && c.name[0]) _snprintf_s(sec, _TRUNCATE, "%s", c.name);
-        else _snprintf_s(sec, _TRUNCATE, "Weapon%d", wt);
-        char secNum[32];
-        _snprintf_s(secNum, _TRUNCATE, "Weapon%d", wt);
-
+        const HeldWeaponPoseCfg* ph1 = writeHeld ? &(*held1)[(size_t)wt] : nullptr;
         const WeaponCfg& c2 = w2[wt];
-        const HeldWeaponPoseCfg* ph2 = (writeHeld && wt < (int)held2->size()) ? &(*held2)[(size_t)wt] : nullptr;
-        char sec2[96];
-        if (w1[wt].name && w1[wt].name[0]) _snprintf_s(sec2, _TRUNCATE, "%s2", w1[wt].name);
-        else _snprintf_s(sec2, _TRUNCATE, "Weapon%d_2", wt);
-        char secNum2[32];
-        _snprintf_s(secNum2, _TRUNCATE, "Weapon%d_2", wt);
-
-        if (!skinDiffMode) {
-            AppendWeaponSectionText(text, sec, c, ph1, writeHeld);
-            if (lstrcmpiA(sec, secNum) != 0)
-                AppendWeaponSectionText(text, secNum, c, ph1, writeHeld);
-            AppendWeaponSectionText(text, sec2, c2, ph2, writeHeld);
-            if (lstrcmpiA(sec2, secNum2) != 0)
-                AppendWeaponSectionText(text, secNum2, c2, ph2, writeHeld);
-            anyWeaponSection = true;
-            continue;
-        }
-
-        const WeaponCfg& ref1 = g_cfg[(size_t)wt];
-        const WeaponCfg& ref2 = g_cfg2[(size_t)wt];
-        const bool body1Diff = !WeaponBodyMatchesRef(c, ref1);
-        const bool held1Diff = writeHeld && ph1 && !HeldPoseMatchesRef(*ph1, heldRef);
-        const bool body2Diff = !WeaponBodyMatchesRef(c2, ref2);
-        const bool held2Diff = writeHeld && ph2 && !HeldPoseMatchesRef(*ph2, heldRef);
-
+        const HeldWeaponPoseCfg* ph2 = writeHeld ? &(*held2)[(size_t)wt] : nullptr;
+        const bool body1Diff = !skinDiffMode || !WeaponBodyMatchesRef(c, g_cfg[wt]);
+        const bool body2Diff = !skinDiffMode || !WeaponBodyMatchesRef(c2, g_cfg2[wt]);
+        const bool held1Diff = ph1 && (!skinDiffMode || !HeldPoseMatchesRef(*ph1, heldRef));
+        const bool held2Diff = ph2 && (!skinDiffMode || !HeldPoseMatchesRef(*ph2, heldRef));
         if (body1Diff || held1Diff) {
+            char section[32];
+            _snprintf_s(section, _TRUNCATE, "Weapon%d", wt);
+            AppendWeaponSectionTextPartial(text, section, c, ph1, body1Diff, held1Diff);
             anyWeaponSection = true;
-            const bool wb = body1Diff;
-            const bool wh = held1Diff;
-            AppendWeaponSectionTextPartial(text, sec, c, ph1, wb, wh);
-            if (lstrcmpiA(sec, secNum) != 0) {
-                if (body1Diff)
-                    AppendWeaponSectionTextPartial(text, secNum, c, ph1, true, wh);
-                else if (held1Diff)
-                    AppendWeaponSectionTextPartial(text, secNum, c, ph1, false, true);
-            }
         }
         if (body2Diff || held2Diff) {
+            char section[32];
+            _snprintf_s(section, _TRUNCATE, "Weapon%d_2", wt);
+            AppendWeaponSectionTextPartial(text, section, c2, ph2, body2Diff, held2Diff);
             anyWeaponSection = true;
-            const bool wb2 = body2Diff;
-            const bool wh2 = held2Diff;
-            AppendWeaponSectionTextPartial(text, sec2, c2, ph2, wb2, wh2);
-            if (lstrcmpiA(sec2, secNum2) != 0) {
-                if (body2Diff)
-                    AppendWeaponSectionTextPartial(text, secNum2, c2, ph2, true, wh2);
-                else if (held2Diff)
-                    AppendWeaponSectionTextPartial(text, secNum2, c2, ph2, false, true);
-            }
         }
         if (body1Diff || held1Diff || body2Diff || held2Diff)
             diffSlotCount++;
@@ -2088,16 +1778,12 @@ void SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& 
             const auto& c1 = (*heldCustom1)[(size_t)wt];
             const auto& c2 = (*heldCustom2)[(size_t)wt];
             for (const auto& kv : c1) {
-                if (skinDiffMode && HeldPoseMatchesRef(kv.second, heldRef))
-                    continue;
                 char sec[256];
                 _snprintf_s(sec, _TRUNCATE, "Weapon%d.Custom.%s", wt, kv.first.c_str());
                 AppendWeaponSectionTextPartial(text, sec, w1[(size_t)wt], &kv.second, false, true);
                 anyWeaponSection = true;
             }
             for (const auto& kv : c2) {
-                if (skinDiffMode && HeldPoseMatchesRef(kv.second, heldRef))
-                    continue;
                 char sec[256];
                 _snprintf_s(sec, _TRUNCATE, "Weapon%d_2.Custom.%s", wt, kv.first.c_str());
                 AppendWeaponSectionTextPartial(text, sec, w2[(size_t)wt], &kv.second, false, true);
@@ -2106,113 +1792,90 @@ void SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& 
         }
     }
 
-    if (!isMainIni && skinDiffMode && !anyWeaponSection)
+    if (skinDiffMode && !anyWeaponSection)
         text += "; (no per-slot overrides in this file — runtime uses global OrcOutFit.ini for all weapon slots.)\n\n";
 
-    if (!OrcWriteTextFileAtomic(iniPath, text))
+    if (!OrcWriteTextFileAtomic(iniPath, text)) {
         OrcLogError("SaveAllWeaponsToIniFile: cannot write %s", iniPath);
-    else {
-        OrcIniCacheInvalidatePath(iniPath);
-        if (skinDiffMode)
-            OrcLogInfo("SaveAllWeaponsToIniFile: skin diff preset written %s (slots with overrides: %d)", iniPath,
-                diffSlotCount);
+        return false;
+    }
+    OrcIniCacheInvalidatePath(iniPath);
+    if (skinDiffMode)
+        OrcLogInfo("SaveAllWeaponsToIniFile: skin diff preset written %s (slots with overrides: %d)", iniPath,
+            diffSlotCount);
+    return true;
+}
+
+static bool TrySetLocalPlayerModel(CPlayerPed* player, int modelId) {
+    __try {
+        // Delete pairs the streaming link and references with the old model ID.
+        if (player->m_pRwObject) {
+            player->DeleteRwObject();
+            if (player->m_pRwObject)
+                return false;
+        }
+        player->SetModelIndex(modelId);
+        return player->m_nModelIndex == modelId && player->m_pRwObject && player->m_pRwObject->type == rpCLUMP;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        OrcLogError("ApplyPendingLocalPlayerModel: model %d change SEH ex=0x%08X", modelId, GetExceptionCode());
+        return false;
     }
 }
-
-// ----------------------------------------------------------------------------
-// Save single weapon section
-// ----------------------------------------------------------------------------
-void SaveWeaponSection(int wt) {
-    if (wt <= 0 || wt >= (int)g_cfg.size()) return;
-    auto& c = g_cfg[wt];
-    char sec[96];
-    if (c.name) _snprintf_s(sec, _TRUNCATE, "%s", c.name);
-    else        _snprintf_s(sec, _TRUNCATE, "Weapon%d", wt);
-    char secNum[32];
-    _snprintf_s(secNum, _TRUNCATE, "Weapon%d", wt);
-
-    std::vector<OrcIniValue> values;
-    auto AddSection = [&](const char* section) {
-        AddIniInt(values, section, "Enabled", c.enabled ? 1 : 0);
-        AddIniInt(values, section, "Bone", c.boneId);
-        AddIniFloat(values, section, "OffsetX", c.x, "%.3f");
-        AddIniFloat(values, section, "OffsetY", c.y, "%.3f");
-        AddIniFloat(values, section, "OffsetZ", c.z, "%.3f");
-        AddIniFloat(values, section, "RotationX", c.rx / D2R, "%.2f");
-        AddIniFloat(values, section, "RotationY", c.ry / D2R, "%.2f");
-        AddIniFloat(values, section, "RotationZ", c.rz / D2R, "%.2f");
-        AddIniFloat(values, section, "Scale", c.scale, "%.3f");
-    };
-    AddSection(sec);
-    if (lstrcmpiA(sec, secNum) != 0)
-        AddSection(secNum);
-    if (!OrcIniWriteValues(g_iniPath, "; OrcOutFit configuration.\n\n", values))
-        OrcLogError("SaveWeaponSection: cannot write %s", g_iniPath);
-}
-
-void SaveWeaponSection2(int wt) {
-    if (wt <= 0 || wt >= (int)g_cfg2.size()) return;
-    auto& c = g_cfg2[wt];
-    char sec[96];
-    if (g_cfg[wt].name) _snprintf_s(sec, _TRUNCATE, "%s2", g_cfg[wt].name);
-    else               _snprintf_s(sec, _TRUNCATE, "Weapon%d_2", wt);
-    char secNum[32];
-    _snprintf_s(secNum, _TRUNCATE, "Weapon%d_2", wt);
-
-    std::vector<OrcIniValue> values;
-    auto AddSection = [&](const char* section) {
-        AddIniInt(values, section, "Enabled", c.enabled ? 1 : 0);
-        AddIniInt(values, section, "Bone", c.boneId);
-        AddIniFloat(values, section, "OffsetX", c.x, "%.3f");
-        AddIniFloat(values, section, "OffsetY", c.y, "%.3f");
-        AddIniFloat(values, section, "OffsetZ", c.z, "%.3f");
-        AddIniFloat(values, section, "RotationX", c.rx / D2R, "%.2f");
-        AddIniFloat(values, section, "RotationY", c.ry / D2R, "%.2f");
-        AddIniFloat(values, section, "RotationZ", c.rz / D2R, "%.2f");
-        AddIniFloat(values, section, "Scale", c.scale, "%.3f");
-    };
-    AddSection(sec);
-    if (lstrcmpiA(sec, secNum) != 0)
-        AddSection(secNum);
-    if (!OrcIniWriteValues(g_iniPath, "; OrcOutFit configuration.\n\n", values))
-        OrcLogError("SaveWeaponSection2: cannot write %s", g_iniPath);
-}
-
 
 static void ApplyPendingLocalPlayerModel() {
     if (g_pendingLocalPedModelId < 0) return;
-    const int modelId = g_pendingLocalPedModelId;
-    g_pendingLocalPedModelId = -1;
 
     CPlayerPed* p = FindPlayerPed(0);
-    if (!p) {
-        OrcLogError("ApplyPendingLocalPlayerModel: no local player ped");
+    if (OrcSkinNativeIsPedModelChangeUnsafe(p))
         return;
-    }
 
-    if (!OrcIsValidStandardPedModelForLocalApply(modelId)) {
+    const int modelId = g_pendingLocalPedModelId;
+    g_pendingLocalPedModelId = -1;
+    if (!OrcIsValidStandardSkinModel(modelId)) {
         OrcLogError("ApplyPendingLocalPlayerModel: model %d is missing or is not MODEL_INFO_PED", modelId);
         return;
     }
 
-    OrcWeaponClearLocalRendered();
+    const int previousModelId = p->m_nModelIndex;
+    RwObject* previousObject = p->m_pRwObject;
+    if (modelId == previousModelId && previousObject)
+        return;
 
-    CStreaming::RequestModel(modelId, 0);
-    for (int i = 0; i < 64 && !CStreaming::HasModelLoaded(modelId); i++)
-        CStreaming::LoadAllRequestedModels(false);
     if (!CStreaming::HasModelLoaded(modelId)) {
-        OrcLogError("ApplyPendingLocalPlayerModel: model %d did not load in time", modelId);
+        CStreaming::RequestModel(modelId, DEFAULT);
+        CStreaming::LoadAllRequestedModels(false);
+    }
+    const auto* model = CModelInfo::GetModelInfo(modelId);
+    if (!CStreaming::HasModelLoaded(modelId) || !model || !model->m_pRwObject) {
+        OrcLogError("ApplyPendingLocalPlayerModel: model %d unavailable after streaming", modelId);
         return;
     }
 
-    using Fn = void(__thiscall*)(CPed*, int);
-    Fn f = reinterpret_cast<Fn>(0x5E4880);
-    f(p, modelId);
+    OrcWeaponClearLocalRendered();
+    CBaseModelInfo* previousModel = CModelInfo::GetModelInfo(previousModelId);
+    if (previousModel)
+        previousModel->AddRef();
+    bool applied = false;
+    __try {
+        applied = TrySetLocalPlayerModel(p, modelId);
+        if (!applied) {
+            const bool keptPrevious = previousObject && p->m_pRwObject == previousObject &&
+                p->m_nModelIndex == previousModelId;
+            const bool restored = keptPrevious || (previousModel && previousModel->m_pRwObject &&
+                TrySetLocalPlayerModel(p, previousModelId));
+            OrcLogError("ApplyPendingLocalPlayerModel: model %d failed, previous model %d available=%d",
+                modelId, previousModelId, restored ? 1 : 0);
+        }
+    } __finally {
+        if (previousModel)
+            previousModel->RemoveRef();
+    }
     InvalidatePerSkinWeaponCache();
     InvalidateObjectSkinParamCache();
     InvalidateStandardObjectSkinParamCache();
     OrcObjectsDestroyAllStandardInstances();
-    OrcLogInfo("ApplyPendingLocalPlayerModel: set local ped model id=%d", modelId);
+    if (applied)
+        OrcLogInfo("ApplyPendingLocalPlayerModel: set local ped model id=%d", modelId);
 }
 
 
@@ -2464,7 +2127,7 @@ static void OnInitRw() {
 static void OnDrawingEvent();
 static void OnPedRenderBefore(CPed* ped);
 static void OnPedRenderAfter(CPed*);
-static void OnGameProcessBegin();
+static void UpdateGameFrame(bool drawingFallback);
 static void OnD3dLost() {
     OrcRestoreWeaponTextureOverrides();
     OrcTextureRemapRestoreAll();
@@ -2473,7 +2136,6 @@ static void OnD3dLost() {
 static void OnD3dReset() {
     OrcRestoreWeaponTextureOverrides();
     OrcTextureRemapRestoreAll();
-    overlay::OnResetBefore();
     overlay::OnResetAfter();
 }
 static void OnShutdownRw();
@@ -2645,9 +2307,11 @@ static void OnDrawingEvent() {
             overlay::SetOpen(false);
         }
     }
+    // SA:MP can replace Idle's Process call after plugin-sdk installs its event.
+    UpdateGameFrame(true);
     OrcWeaponSkinPresetDrainCompletedLoads();
     OrcWeaponsUiPrewarmOnIdle();
-    samp_bridge::Poll(g_toggleCommand.c_str(), &ToggleOverlayFromSamp);
+    samp_bridge::Poll(&ToggleOverlayFromSamp);
     RefreshActivationRouting();
     overlay::Init();  // no-op after first time
     ApplyPendingLocalPlayerModel();
@@ -2743,14 +2407,28 @@ static void OnPedRenderAfter(CPed*) {
     OrcTextureRemapRestoreAfter();
 }
 
-static void OnGameProcessBegin() {
+static void UpdateGameFrame(bool drawingFallback) {
     if (g_orcRuntimeShuttingDown)
         return;
+
+    static bool updated = false;
+    static unsigned int lastFrame = 0;
+    const unsigned int frame = CTimer::m_FrameCounter;
+    if (updated && lastFrame == frame)
+        return;
+    updated = true;
+    lastFrame = frame;
+    if (drawingFallback) {
+        static bool logged = false;
+        if (!logged) {
+            OrcLogInfo("runtime frame update: drawing fallback active");
+            logged = true;
+        }
+    }
 
     static bool pollSilentPatchCompat = true;
     if (pollSilentPatchCompat)
         pollSilentPatchCompat = OrcSilentPatchCompatPoll();
-    overlay::ReleaseInputCaptureIfClosed();
     OrcHeldPoseBeginSimFrame();
     OrcHeldWeaponTraceGameProcessTick();
     OrcWeaponAudioOnGameProcess();
@@ -2798,7 +2476,7 @@ public:
         // LoadConfig откладываем до первого кадра: к этому моменту DllMain уже
         // проставит g_iniPath через LogInit().
         Events::initRwEvent.after += &OnInitRw;
-        Events::gameProcessEvent += &OnGameProcessBegin;
+        Events::gameProcessEvent += [] { UpdateGameFrame(false); };
         Events::drawingEvent += &OnDrawingEvent;
         Events::initGameEvent += &OrcTextureRemapRefreshAdditionalTxds;
         Events::reInitGameEvent += &OrcWeaponAudioStopPlayback;

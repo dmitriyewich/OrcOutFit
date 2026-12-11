@@ -142,7 +142,8 @@ void ResolveShotFx(ShotFx& shot, const RwV3d& muzzle) {
     const bool left = !shot.sampDirect && IsLeftHandShot(ped, shot.weaponType, muzzle, fireOffset);
     const OrcHeldGunflash* gunflash = nullptr;
     RwObject* clone = nullptr;
-    const bool hasReplacement = OrcTryResolveHeldReplacementGunflash(ped, shot.weaponType, left, clone, gunflash);
+    const std::string* replacementKey = nullptr;
+    OrcTryResolveHeldReplacementGunflash(ped, shot.weaponType, left, clone, gunflash, &replacementKey);
     shot.hasReplacementFlashMesh = gunflash && !gunflash->atomics.empty();
     if (!ped->bCalledPreRender)
         return;
@@ -152,7 +153,7 @@ void ResolveShotFx(ShotFx& shot, const RwV3d& muzzle) {
         return;
 
     const HeldWeaponPoseCfg& pose = GetHeldPoseForPed(ped, shot.weaponType,
-        left && g_considerWeaponSkills, hasReplacement ? nullptr : &g_stockPoseKey);
+        left && g_considerWeaponSkills, replacementKey ? replacementKey : &g_stockPoseKey);
     const bool hasMuzzleLocator = gunflash && gunflash->hasMuzzleOffset;
     if (!hasMuzzleLocator && !pose.enabled)
         return;

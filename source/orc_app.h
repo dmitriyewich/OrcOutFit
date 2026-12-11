@@ -147,6 +147,7 @@ struct OrcResolvedPedSkin {
     bool fromRandomPool = false;
 };
 const char* OrcGetSelectedManualSkinDffName();
+// Late updates resolve only the manual and nickname bindings. Random skins are assigned on SetModelIndex.
 OrcResolvedPedSkin OrcResolveSkinForPed(CPed* ped, CPlayerPed* localPlayer);
 OrcResolvedPedSkin OrcResolveSkinForPedModel(CPed* ped, CPlayerPed* localPlayer, int baseModelId);
 bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s);
@@ -162,29 +163,29 @@ extern int g_uiSkinEditIdx;
 extern int g_uiStdSkinEditModelId;
 extern int g_uiCustomIdx;
 
-void LoadConfig();
+enum class OrcMainIniLoadResult { Loaded, SaveBlocked, ReadFailed };
+OrcMainIniLoadResult LoadConfig();
+void OrcSetToggleCommand(std::string command);
 void RefreshActivationRouting();
 void DiscoverCustomObjectsAndEnsureIni();
-void DiscoverCustomSkins();
-void DiscoverWeaponReplacements(bool rerollStickyChoices);
-void DiscoverWeaponTextures();
+bool DiscoverCustomSkins();
+bool OrcRescanRandomSkinPools();
 void LoadStandardObjectsFromIni();
-void LoadStandardSkinsFromIni();
-void SaveStandardObjectListToIni();
-bool AddStandardObjectSlot(int modelId);
-void RemoveStandardObjectSlot(size_t index);
-bool IsValidStandardObjectModel(int modelId);
+enum class OrcStandardSkinsLoadResult { Loaded, Missing, Failed };
+OrcStandardSkinsLoadResult LoadStandardSkinsFromIni();
+enum class StandardObjectAddResult { Success, InvalidModel, WriteFailed };
+StandardObjectAddResult AddStandardObjectSlot(int modelId);
+bool RemoveStandardObjectSlot(size_t index);
 
-void SaveWeaponSection(int weaponIndex);
-void SaveWeaponSection2(int weaponIndex);
-void SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& w1, const std::vector<WeaponCfg>& w2,
+bool SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& w1, const std::vector<WeaponCfg>& w2,
     const std::vector<HeldWeaponPoseCfg>* held1 = nullptr,
     const std::vector<HeldWeaponPoseCfg>* held2 = nullptr,
     const HeldWeaponCustomOverridesByWeapon* heldCustom1 = nullptr,
     const HeldWeaponCustomOverridesByWeapon* heldCustom2 = nullptr);
-void SaveSkinCfgToIni(const CustomSkinCfg& s);
-void SaveStandardSkinCfgToIni(const StandardSkinCfg& s);
-void SaveSkinModeIni();
+bool SaveSkinCfgToIni(const CustomSkinCfg& s);
+bool SaveStandardSkinCfgToIni(const StandardSkinCfg& s);
+enum class OrcMainIniSaveStatus { Idle, Pending, Error };
+OrcMainIniSaveStatus OrcGetMainIniSaveStatus();
 void SaveMainIni();
 
 void InvalidatePerSkinWeaponCache();
@@ -214,7 +215,7 @@ int OrcGetLocalPlayerModelId();
 
 // Ped.dat DFF names with model ids (for UI lists).
 void OrcCollectPedSkins(std::vector<std::pair<std::string, int>>& out);
-void OrcCollectRandomSkinPools(std::vector<SkinRandomPoolInfo>& out);
+const std::vector<SkinRandomPoolInfo>& OrcGetRandomSkinPools();
 WeaponReplacementStats OrcGetWeaponReplacementStats();
 WeaponTextureStats OrcGetWeaponTextureStats();
 void OrcCollectPedTextureRemapStats(std::vector<TextureRemapModelStats>& out);
@@ -228,11 +229,10 @@ bool OrcSaveLocalPedTextureRemapNickBinding(const char* nickCsv);
 bool OrcDeleteLocalPedTextureRemapNickBinding(int bindingId);
 
 bool LoadObjectSkinParamsFromIni(const char* iniPath, const char* skinDffName, CustomObjectSkinParams& out);
-void SaveObjectSkinParamsToIni(const char* iniPath, const char* skinDffName, const CustomObjectSkinParams& p);
+bool SaveObjectSkinParamsToIni(const char* iniPath, const char* skinDffName, const CustomObjectSkinParams& p);
 bool LoadStandardObjectSkinParamsFromIni(int modelId, int slot, const char* skinDffName, CustomObjectSkinParams& out);
-void SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDffName, const CustomObjectSkinParams& p);
+bool SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDffName, const CustomObjectSkinParams& p);
 
-bool OrcIsValidStandardPedModelForLocalApply(int modelId);
 void OrcObjectsBeginFrame();
 void OrcObjectsReleaseAllInstances();
 void OrcObjectsDestroyAllStandardInstances();
@@ -254,8 +254,8 @@ const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
     const std::string* drawKey = nullptr);
 /// Совпадает ли выбранный в UI `Weapons\<picker>.ini` с реальным путём пресета педа (lookup/raw DFF сравнение, как в оружейном live-preview).
 bool OrcWeaponUiLivePreviewMatchesPedWeaponsIni(CPed* ped);
-/// Сброс live-preview оружия/«В руке», когда меню закрыто (иначе INI с диска может игнорироваться).
-void OrcClearWeaponUiLivePreviewWhenMenuClosed();
+/// Сброс предпросмотра объектов и оружия при закрытии меню.
+void OrcClearUiLivePreview();
 /// Детальный лог, почему пресет held не активен (throttled внутри).
 const char* VkToString(int vk);
 int ParseActivationVk(const char* text);

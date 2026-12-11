@@ -37,6 +37,30 @@ static const char* T(OrcTextId id) {
     return OrcText(id);
 }
 
+bool OrcUiBeginTabItem(OrcTextId id, bool scrollContent) {
+    char label[128];
+    _snprintf_s(label, _TRUNCATE, "%s###tab_%u", T(id), static_cast<unsigned>(id));
+    if (!ImGui::BeginTabItem(label))
+        return false;
+    if (!scrollContent || ImGui::BeginChild("##tab_content"))
+        return true;
+    ImGui::EndChild();
+    ImGui::EndTabItem();
+    return false;
+}
+
+void OrcUiEndTabItem(bool scrollContent) {
+    if (scrollContent)
+        ImGui::EndChild();
+    ImGui::EndTabItem();
+}
+
+void OrcUiTextDisabledWrapped(const char* text) {
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", text);
+    ImGui::PopTextWrapPos();
+}
+
 static float UiLayoutScale() {
     const float scale = overlay::GetCurrentUiScale();
     if (!std::isfinite(scale) || scale <= 0.0f)
@@ -51,7 +75,7 @@ float OrcUiScaled(float value) {
 static float UiControlWidth(float avail) {
     const float minWidth = OrcUiScaled(138.0f);
     const float maxWidth = OrcUiScaled(240.0f);
-    return std::min(maxWidth, std::max(minWidth, avail * 0.48f));
+    return std::min(avail * 0.58f, std::clamp(avail * 0.48f, minWidth, maxWidth));
 }
 
 static float UiEdgeGutter() {
@@ -112,10 +136,10 @@ bool OrcUiPedSkinPickerRowWithMySkin(const char* id,
         comboW = std::max(1.0f, contentW - labelW - buttonW);
     }
 
-    if (ImGui::BeginTable("##ped_skin_combo_current", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings, ImVec2(avail, 0.0f))) {
-        ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labelW);
+    if (ImGui::BeginTable("##ped_skin_combo_current", 3, ImGuiTableFlags_NoSavedSettings, ImVec2(avail, 0.0f))) {
+        ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthStretch, labelW);
         ImGui::TableSetupColumn("##mine", ImGuiTableColumnFlags_WidthFixed, buttonW);
-        ImGui::TableSetupColumn("##combo", ImGuiTableColumnFlags_WidthFixed, comboW);
+        ImGui::TableSetupColumn("##combo", ImGuiTableColumnFlags_WidthStretch, comboW);
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         ImGui::AlignTextToFramePadding();
@@ -134,10 +158,10 @@ bool OrcUiPedSkinPickerRowWithMySkin(const char* id,
         ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x));
         if (ImGui::BeginCombo("##value", comboLbl)) {
             CPlayerPed* pl = FindPlayerPed(0);
-            const std::string onMe = pl ? GetPedStdSkinDffName(pl) : std::string{};
+            const std::string onMe = pl ? OrcUiLowerAscii(GetPedStdSkinDffName(pl)) : std::string{};
             for (int i = 0; i < (int)pedSkins.size(); i++) {
                 const bool sel = (i == *index);
-                const bool onPlayer = !onMe.empty() && OrcUiLowerAscii(pedSkins[(size_t)i].first) == OrcUiLowerAscii(onMe);
+                const bool onPlayer = !onMe.empty() && OrcUiLowerAscii(pedSkins[(size_t)i].first) == onMe;
                 char rowLbl[192];
                 OrcUiPedSkinListLabel(rowLbl, sizeof(rowLbl), pedSkins[(size_t)i].first.c_str(), pedSkins[(size_t)i].second);
                 if (ImGui::Selectable(rowLbl, sel)) {
@@ -174,12 +198,12 @@ static bool OrcUiBeginControlRowEx(const char* id, const char* label, float* out
     const float controlW = UiControlWidth(avail);
     const float labelW = std::max(1.0f, avail - controlW);
 
-    if (!ImGui::BeginTable("##control_row", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings, ImVec2(avail, 0.0f))) {
+    if (!ImGui::BeginTable("##control_row", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings, ImVec2(avail, 0.0f))) {
         ImGui::PopID();
         return false;
     }
-    ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labelW);
-    ImGui::TableSetupColumn("##control", ImGuiTableColumnFlags_WidthFixed, controlW);
+    ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthStretch, labelW);
+    ImGui::TableSetupColumn("##control", ImGuiTableColumnFlags_WidthStretch, controlW);
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
     ImGui::AlignTextToFramePadding();
@@ -231,10 +255,11 @@ static bool UiRadioButton(const char* id, const char* label, bool active) {
     return changed;
 }
 
-static bool UiInputText(const char* id, const char* label, char* buffer, size_t bufferSize, ImGuiInputTextFlags flags = 0) {
+static bool UiInputText(const char* id, const char* label, char* buffer, size_t bufferSize, int& activeFrame) {
     if (!OrcUiBeginControlRow(id, label))
         return false;
-    const bool changed = ImGui::InputText("##value", buffer, bufferSize, flags);
+    const bool changed = ImGui::InputText("##value", buffer, bufferSize);
+    activeFrame = ImGui::IsItemActive() ? ImGui::GetFrameCount() : -1;
     OrcUiEndControlRow();
     return changed;
 }
@@ -251,7 +276,8 @@ static void UiHelpMarker(const char* tooltip) {
     }
 }
 
-static bool UiInputTextWithHelp(const char* id, const char* label, const char* tooltip, char* buffer, size_t bufferSize, ImGuiInputTextFlags flags = 0) {
+static bool UiInputTextWithHelp(const char* id, const char* label, const char* tooltip, char* buffer, size_t bufferSize,
+    int& activeFrame, ImGuiInputTextFlags flags = 0) {
     float controlW = 0.0f;
     if (!OrcUiBeginControlRowEx(id, label, &controlW))
         return false;
@@ -259,9 +285,10 @@ static bool UiInputTextWithHelp(const char* id, const char* label, const char* t
     const char* marker = "(?)";
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
     const float markerW = ImGui::CalcTextSize(marker).x;
-    const float inputW = std::max(OrcUiScaled(72.0f), controlW - spacing - markerW);
+    const float inputW = std::max(1.0f, controlW - spacing - markerW);
     ImGui::SetNextItemWidth(inputW);
     const bool changed = ImGui::InputText("##value", buffer, bufferSize, flags);
+    activeFrame = ImGui::IsItemActive() ? ImGui::GetFrameCount() : -1;
     ImGui::SameLine(0.0f, spacing);
     UiHelpMarker(tooltip);
     OrcUiEndControlRow();
@@ -284,8 +311,25 @@ bool OrcUiInputInt(const char* id, const char* label, int* value, int step, int 
     return changed;
 }
 
-static void OrcUiSaveMainIniDebounced() {
-    SaveMainIni();
+void OrcUiWriteFeedback::Report(bool ok) {
+    Report(ok ? OrcTextId::FileWriteSucceeded : OrcTextId::FileWriteFailed);
+}
+
+void OrcUiWriteFeedback::Report(OrcTextId message) {
+    message_ = message;
+    showUntil_ = ImGui::GetTime() + 4.0;
+}
+
+void OrcUiWriteFeedback::Draw() const {
+    if (ImGui::GetTime() < showUntil_)
+        ImGui::TextWrapped("%s", T(message_));
+}
+
+static void OrcUiDrawMainIniStatus() {
+    const OrcMainIniSaveStatus status = OrcGetMainIniSaveStatus();
+    const OrcTextId id = status == OrcMainIniSaveStatus::Error ? OrcTextId::MainIniAutosaveError
+        : status == OrcMainIniSaveStatus::Pending ? OrcTextId::MainIniAutosavePending : OrcTextId::MainIniAutosave;
+    ImGui::TextWrapped("%s", T(id));
 }
 
 static bool OrcUiComboTrace012(const char* rowId, OrcTextId labelId, int* value) {
@@ -312,7 +356,7 @@ static bool OrcUiComboTrace012(const char* rowId, OrcTextId labelId, int* value)
     OrcUiEndControlRow();
     if (changed) {
         *value = v;
-        OrcUiSaveMainIniDebounced();
+        SaveMainIni();
     }
     return changed;
 }
@@ -537,7 +581,7 @@ static int g_uiStdObjectIdx = 0;
 static int g_uiStdObjectSkinListIdx = 0;
 static CustomObjectSkinParams g_uiStdObjParams{};
 static bool g_uiStdObjParamsLoaded = false;
-static bool g_uiStdObjectAddFailed = false;
+static StandardObjectAddResult g_uiStdObjectAddResult = StandardObjectAddResult::Success;
 
 static int g_uiStdSkinListIdx = 0;
 int g_uiStdSkinEditModelId = -1;
@@ -609,6 +653,13 @@ static void OrcUiLanguageSelector(const char* id) {
 }
 
 void OrcUiDraw() {
+    g_livePreviewObjectActive = false;
+    g_livePreviewStandardObjectActive = false;
+    g_livePreviewWeaponsActive = false;
+    g_livePreviewHeldActive = false;
+    g_livePreviewHeldCustomForceActive = false;
+    g_livePreviewHeldBaseForceVanilla = false;
+
     ImGuiIO& io = ImGui::GetIO();
     const float uiScale = UiLayoutScale();
     ImVec2 minSize;
@@ -627,8 +678,6 @@ void OrcUiDraw() {
             applyWindowRect = true;
         } else if (std::fabs(uiScale - g_mainWindowAppliedScale) > 0.001f) {
             const float ratio = uiScale / std::max(g_mainWindowAppliedScale, 0.001f);
-            g_mainWindowPos.x *= ratio;
-            g_mainWindowPos.y *= ratio;
             g_mainWindowSize.x *= ratio;
             g_mainWindowSize.y *= ratio;
             g_mainWindowAppliedScale = uiScale;
@@ -669,34 +718,39 @@ void OrcUiDraw() {
     g_mainWindowSize = actualSize;
     ClampMainWindowRect(io.DisplaySize, g_mainWindowPos, g_mainWindowSize, uiScale);
     g_mainWindowApplyRect = UiVec2Changed(actualPos, g_mainWindowPos) || UiVec2Changed(actualSize, g_mainWindowSize);
-    if (!open) overlay::SetOpen(false);
+    if (!open) {
+        ImGui::End();
+        overlay::SetOpen(false);
+        return;
+    }
 
-    if (ImGui::BeginTabBar("OrcOutFitTabs", ImGuiTabBarFlags_None)) {
+    if (ImGui::BeginTabBar("OrcOutFitTabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
 
         // ------------------------------------------------------------------
         // Main
         // ------------------------------------------------------------------
-        if (ImGui::BeginTabItem(T(OrcTextId::TabMain))) {
-            OrcUiCheckbox("plugin_enabled", T(OrcTextId::PluginEnabled), &g_enabled);
+        if (OrcUiBeginTabItem(OrcTextId::TabMain)) {
+            OrcUiLanguageSelector("language");
+            bool mainChanged = OrcUiCheckbox("plugin_enabled", T(OrcTextId::PluginEnabled), &g_enabled);
 
             ImGui::Separator();
             ImGui::TextUnformatted(T(OrcTextId::Features));
-            OrcUiCheckbox("render_all_peds_weapons", T(OrcTextId::RenderWeaponsForAllPeds), &g_renderAllPedsWeapons);
-            OrcUiCheckbox("render_all_peds_objects", T(OrcTextId::RenderObjectsForAllPeds), &g_renderAllPedsObjects);
+            mainChanged |= OrcUiCheckbox("render_all_peds_weapons", T(OrcTextId::RenderWeaponsForAllPeds), &g_renderAllPedsWeapons);
+            mainChanged |= OrcUiCheckbox("render_all_peds_objects", T(OrcTextId::RenderObjectsForAllPeds), &g_renderAllPedsObjects);
             if (g_renderAllPedsWeapons || g_renderAllPedsObjects) {
-                UiSliderFloat("all_peds_radius", T(OrcTextId::AllPedsRadius), &g_renderAllPedsRadius, 5.0f, 500.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                mainChanged |= UiSliderFloat("all_peds_radius", T(OrcTextId::AllPedsRadius), &g_renderAllPedsRadius, 5.0f, 500.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
             }
-            OrcUiCheckbox("consider_weapon_skills", T(OrcTextId::ConsiderWeaponSkills), &g_considerWeaponSkills);
-            OrcUiCheckbox("render_custom_objects", T(OrcTextId::RenderCustomObjects), &g_renderCustomObjects);
-            OrcUiCheckbox("render_standard_objects", T(OrcTextId::RenderStandardObjects), &g_renderStandardObjects);
-            OrcUiCheckbox("skin_mode", T(OrcTextId::SkinMode), &g_skinModeEnabled);
+            mainChanged |= OrcUiCheckbox("consider_weapon_skills", T(OrcTextId::ConsiderWeaponSkills), &g_considerWeaponSkills);
+            mainChanged |= OrcUiCheckbox("render_custom_objects", T(OrcTextId::RenderCustomObjects), &g_renderCustomObjects);
+            mainChanged |= OrcUiCheckbox("render_standard_objects", T(OrcTextId::RenderStandardObjects), &g_renderStandardObjects);
+            mainChanged |= OrcUiCheckbox("skin_mode", T(OrcTextId::SkinMode), &g_skinModeEnabled);
             const bool sampNickUiOff = samp_bridge::IsSampPresent() && !samp_bridge::IsSampBuildKnown();
             if (sampNickUiOff)
                 ImGui::TextWrapped("%s", T(OrcTextId::UnsupportedSampNickBinding));
             ImGui::BeginDisabled(sampNickUiOff);
-            OrcUiCheckbox("skin_nick_binding", T(OrcTextId::SkinNickBinding), &g_skinNickMode);
+            mainChanged |= OrcUiCheckbox("skin_nick_binding", T(OrcTextId::SkinNickBinding), &g_skinNickMode);
             ImGui::EndDisabled();
-            OrcUiCheckbox("skin_always_selected", T(OrcTextId::SkinAlwaysSelectedForMe), &g_skinLocalPreferSelected);
+            mainChanged |= OrcUiCheckbox("skin_always_selected", T(OrcTextId::SkinAlwaysSelectedForMe), &g_skinLocalPreferSelected);
             ImGui::TextWrapped("%s", T(OrcTextId::SkinAlwaysSelectedHint));
             int logCombo = static_cast<int>(g_orcLogLevel);
             const OrcTextId logLabels[] = { OrcTextId::LogOff, OrcTextId::LogErrorsOnly, OrcTextId::LogInfoFull };
@@ -708,14 +762,14 @@ void OrcUiDraw() {
                         if (ImGui::Selectable(T(logLabels[i]), logCombo == i)) {
                             logCombo = i;
                             g_orcLogLevel = static_cast<OrcLogLevel>(logCombo);
-                            OrcUiSaveMainIniDebounced();
+                            SaveMainIni();
                         }
                     }
                     ImGui::EndCombo();
                 }
                 OrcUiEndControlRow();
             }
-            ImGui::TextDisabled("%s", OrcLogGetPath());
+            OrcUiTextDisabledWrapped(OrcLogGetPath());
 
             if (ImGui::CollapsingHeader(T(OrcTextId::UiFeaturesDiagnosticsHeader), ImGuiTreeNodeFlags_None)) {
                 ImGui::TextWrapped("%s", T(OrcTextId::UiFeaturesDiagnosticsHint));
@@ -723,7 +777,7 @@ void OrcUiDraw() {
                 bool heldDbg = g_heldPoseDebug;
                 if (OrcUiCheckbox("held_pose_debug", T(OrcTextId::HeldPoseDebugUi), &heldDbg)) {
                     g_heldPoseDebug = heldDbg;
-                    OrcUiSaveMainIniDebounced();
+                    SaveMainIni();
                 }
                 int heldMs = g_heldWeaponStatusIntervalMs;
                 if (OrcUiInputInt("held_status_ms", T(OrcTextId::HeldWeaponStatusIntervalUi), &heldMs, 500, 1000,
@@ -733,36 +787,34 @@ void OrcUiDraw() {
                     if (heldMs > 0 && heldMs < 3000 && g_heldWeaponTrace > 0)
                         heldMs = 3000;
                     g_heldWeaponStatusIntervalMs = heldMs;
-                    OrcUiSaveMainIniDebounced();
+                    SaveMainIni();
                 }
             }
 
             ImGui::Separator();
-            if (OrcUiButtonFullWidth(T(OrcTextId::SaveMainFeatures))) {
+            if (mainChanged)
                 SaveMainIni();
-                RefreshActivationRouting();
-                OrcLogInfo("UI: saved main INI + skin mode flags");
-            }
+            OrcUiDrawMainIniStatus();
             ImGui::TextWrapped("%s", g_iniPath);
             ImGui::TextWrapped("%s", OrcFormat(OrcTextId::DataPathFormat, g_gameObjDir).c_str());
             ImGui::TextWrapped("%s", OrcFormat(OrcTextId::WeaponsPathFormat, g_gameWeaponsDir).c_str());
             ImGui::TextWrapped("%s", OrcFormat(OrcTextId::SkinsPathFormat, g_gameSkinDir).c_str());
 
-            ImGui::EndTabItem();
+            OrcUiEndTabItem();
         }
 
         // ------------------------------------------------------------------
         // Weapons
         // ------------------------------------------------------------------
-        if (ImGui::BeginTabItem(T(OrcTextId::TabWeapons))) {
+        if (OrcUiBeginTabItem(OrcTextId::TabWeapons, false)) {
             OrcWeaponsUiDrawWeaponsTab();
-            ImGui::EndTabItem();
+            OrcUiEndTabItem(false);
         }
 
         // ------------------------------------------------------------------
         // Objects
         // ------------------------------------------------------------------
-        if (ImGui::BeginTabItem(T(OrcTextId::TabObjects))) {
+        if (OrcUiBeginTabItem(OrcTextId::TabObjects, false)) {
             if (OrcUiButtonFullWidth(T(OrcTextId::RescanObjects))) {
                 DiscoverCustomObjectsAndEnsureIni();
                 LoadStandardObjectsFromIni();
@@ -771,8 +823,8 @@ void OrcUiDraw() {
                 g_uiStdObjParamsLoaded = false;
             }
             ImGui::Separator();
-            if (ImGui::BeginTabBar("OrcOutFitObjectSubTabs", ImGuiTabBarFlags_None)) {
-                if (ImGui::BeginTabItem(T(OrcTextId::TabCustomObjects))) {
+            if (ImGui::BeginTabBar("OrcOutFitObjectSubTabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+                if (OrcUiBeginTabItem(OrcTextId::TabCustomObjects)) {
                     ImGui::TextWrapped("%s", g_gameObjDir);
                     ImGui::Separator();
 
@@ -780,7 +832,7 @@ void OrcUiDraw() {
                 g_livePreviewObjectActive = false;
                 g_livePreviewObjectIniPath.clear();
                 g_livePreviewObjectSkinDff.clear();
-                ImGui::TextDisabled("%s", T(OrcTextId::NoDffObjectsFolder));
+                OrcUiTextDisabledWrapped(T(OrcTextId::NoDffObjectsFolder));
                 if (OrcUiButtonFullWidth(T(OrcTextId::Rescan)))
                     DiscoverCustomObjectsAndEnsureIni();
             } else {
@@ -810,26 +862,16 @@ void OrcUiDraw() {
                 std::vector<std::pair<std::string, int>> pedSkins;
                 OrcCollectPedSkins(pedSkins);
                 if (pedSkins.empty()) {
-                    ImGui::TextDisabled("%s", T(OrcTextId::NoPedModelsInCache));
+                    OrcUiTextDisabledWrapped(T(OrcTextId::NoPedModelsInCache));
                 } else {
                     if (g_uiObjSkinListIdx < 0 || g_uiObjSkinListIdx >= (int)pedSkins.size())
                         g_uiObjSkinListIdx = 0;
-                    if (!g_uiObjParamsLoaded) {
+                    const bool skinChanged = UiPedSkinComboWithMySkin("objskin", T(OrcTextId::PedSkinDffName), pedSkins, &g_uiObjSkinListIdx);
+                    if (skinChanged || !g_uiObjParamsLoaded) {
                         const std::string& sdff = pedSkins[(size_t)g_uiObjSkinListIdx].first;
-                        if (!LoadObjectSkinParamsFromIni(obj.iniPath.c_str(), sdff.c_str(), g_uiObjParams)) {
-                            g_uiObjParams = CustomObjectSkinParams{};
-                            g_uiObjParams.enabled = true;
-                            g_uiObjParams.boneId = BONE_R_THIGH;
-                        }
+                        g_uiObjParams = {};
+                        LoadObjectSkinParamsFromIni(obj.iniPath.c_str(), sdff.c_str(), g_uiObjParams);
                         g_uiObjParamsLoaded = true;
-                    }
-                    if (UiPedSkinComboWithMySkin("objskin", T(OrcTextId::PedSkinDffName), pedSkins, &g_uiObjSkinListIdx)) {
-                        const std::string& sdff = pedSkins[(size_t)g_uiObjSkinListIdx].first;
-                        if (!LoadObjectSkinParamsFromIni(obj.iniPath.c_str(), sdff.c_str(), g_uiObjParams)) {
-                            g_uiObjParams = CustomObjectSkinParams{};
-                            g_uiObjParams.enabled = true;
-                            g_uiObjParams.boneId = BONE_R_THIGH;
-                        }
                     }
                 }
 
@@ -859,18 +901,22 @@ void OrcUiDraw() {
                 if (OrcUiDragFloat("orz", T(OrcTextId::RotationZ), &rzd, 0.5f, -180.0f, 180.0f, "%.1f")) g_uiObjParams.rz = rzd * D2R;
 
                 OrcUiDragFloat("osc", T(OrcTextId::Scale), &g_uiObjParams.scale, 0.01f, 0.05f, 10.0f, "%.3f");
-                UiDragFloat3("oscxyz", T(OrcTextId::ScaleXyz), &g_uiObjParams.scaleX, 0.01f, 0.05f, 10.0f, "%.3f");
+                float scale[] = {g_uiObjParams.scaleX, g_uiObjParams.scaleY, g_uiObjParams.scaleZ};
+                if (UiDragFloat3("oscxyz", T(OrcTextId::ScaleXyz), scale, 0.01f, 0.05f, 10.0f, "%.3f")) {
+                    g_uiObjParams.scaleX = scale[0];
+                    g_uiObjParams.scaleY = scale[1];
+                    g_uiObjParams.scaleZ = scale[2];
+                }
 
                 WeaponFilterEditorParams(g_uiObjParams);
 
                 ImGui::Separator();
                 if (!pedSkins.empty()) {
-                    if (OrcUiButtonFullWidth(T(OrcTextId::SaveSkinSectionToObjectIni))) {
-                        SaveObjectSkinParamsToIni(obj.iniPath.c_str(), pedSkins[(size_t)g_uiObjSkinListIdx].first.c_str(), g_uiObjParams);
-                        g_livePreviewObjectActive = false;
-                        g_livePreviewObjectIniPath.clear();
-                        g_livePreviewObjectSkinDff.clear();
-                    }
+                    static OrcUiWriteFeedback saveFeedback;
+                    if (OrcUiButtonFullWidth(T(OrcTextId::SaveSkinSectionToObjectIni)))
+                        saveFeedback.Report(SaveObjectSkinParamsToIni(obj.iniPath.c_str(),
+                            pedSkins[(size_t)g_uiObjSkinListIdx].first.c_str(), g_uiObjParams));
+                    saveFeedback.Draw();
                 }
                 if (!pedSkins.empty() &&
                     g_uiObjSkinListIdx >= 0 &&
@@ -886,27 +932,30 @@ void OrcUiDraw() {
                 }
             }
 
-                    ImGui::EndTabItem();
+                    OrcUiEndTabItem();
                 }
 
-                if (ImGui::BeginTabItem(T(OrcTextId::TabStandardObjects))) {
-                    OrcUiInputInt("std_object_id", T(OrcTextId::StandardObjectModelId), &g_uiStdObjectModelId, 1, 10, ImGuiInputTextFlags_CharsDecimal);
+                if (OrcUiBeginTabItem(OrcTextId::TabStandardObjects)) {
+                    if (OrcUiInputInt("std_object_id", T(OrcTextId::StandardObjectModelId), &g_uiStdObjectModelId, 1, 10, ImGuiInputTextFlags_CharsDecimal))
+                        g_uiStdObjectAddResult = StandardObjectAddResult::Success;
                     if (OrcUiButtonFullWidth(T(OrcTextId::AddStandardObject))) {
-                        g_uiStdObjectAddFailed = !AddStandardObjectSlot(g_uiStdObjectModelId);
-                        if (!g_uiStdObjectAddFailed) {
+                        g_uiStdObjectAddResult = AddStandardObjectSlot(g_uiStdObjectModelId);
+                        if (g_uiStdObjectAddResult == StandardObjectAddResult::Success) {
                             g_uiStdObjectIdx = (int)g_standardObjects.size() - 1;
                             g_uiStdObjParamsLoaded = false;
                         }
                     }
-                    if (g_uiStdObjectAddFailed)
-                        ImGui::TextDisabled("%s", T(OrcTextId::InvalidStandardObjectModel));
+                    if (g_uiStdObjectAddResult == StandardObjectAddResult::InvalidModel)
+                        ImGui::TextWrapped("%s", T(OrcTextId::InvalidStandardObjectModel));
+                    else if (g_uiStdObjectAddResult == StandardObjectAddResult::WriteFailed)
+                        ImGui::TextWrapped("%s", T(OrcTextId::FileWriteFailed));
 
                     ImGui::Separator();
                     std::vector<std::pair<std::string, int>> pedSkins;
                     OrcCollectPedSkins(pedSkins);
                     if (g_standardObjects.empty()) {
                         g_livePreviewStandardObjectActive = false;
-                        ImGui::TextDisabled("%s", T(OrcTextId::StandardObjectListEmpty));
+                        OrcUiTextDisabledWrapped(T(OrcTextId::StandardObjectListEmpty));
                     } else {
                         if (g_uiStdObjectIdx < 0 || g_uiStdObjectIdx >= (int)g_standardObjects.size())
                             g_uiStdObjectIdx = 0;
@@ -938,26 +987,16 @@ void OrcUiDraw() {
 
                         if (pedSkins.empty()) {
                             g_livePreviewStandardObjectActive = false;
-                            ImGui::TextDisabled("%s", T(OrcTextId::NoPedModelsInCache));
+                            OrcUiTextDisabledWrapped(T(OrcTextId::NoPedModelsInCache));
                         } else {
                             if (g_uiStdObjectSkinListIdx < 0 || g_uiStdObjectSkinListIdx >= (int)pedSkins.size())
                                 g_uiStdObjectSkinListIdx = 0;
-                            if (!g_uiStdObjParamsLoaded) {
+                            const bool skinChanged = UiPedSkinComboWithMySkin("std_obj_skin", T(OrcTextId::PedSkinDffName), pedSkins, &g_uiStdObjectSkinListIdx);
+                            if (skinChanged || !g_uiStdObjParamsLoaded) {
                                 const std::string& sdff = pedSkins[(size_t)g_uiStdObjectSkinListIdx].first;
-                                if (!LoadStandardObjectSkinParamsFromIni(obj.modelId, obj.slot, sdff.c_str(), g_uiStdObjParams)) {
-                                    g_uiStdObjParams = CustomObjectSkinParams{};
-                                    g_uiStdObjParams.enabled = true;
-                                    g_uiStdObjParams.boneId = BONE_R_THIGH;
-                                }
+                                g_uiStdObjParams = {};
+                                LoadStandardObjectSkinParamsFromIni(obj.modelId, obj.slot, sdff.c_str(), g_uiStdObjParams);
                                 g_uiStdObjParamsLoaded = true;
-                            }
-                            if (UiPedSkinComboWithMySkin("std_obj_skin", T(OrcTextId::PedSkinDffName), pedSkins, &g_uiStdObjectSkinListIdx)) {
-                                const std::string& sdff = pedSkins[(size_t)g_uiStdObjectSkinListIdx].first;
-                                if (!LoadStandardObjectSkinParamsFromIni(obj.modelId, obj.slot, sdff.c_str(), g_uiStdObjParams)) {
-                                    g_uiStdObjParams = CustomObjectSkinParams{};
-                                    g_uiStdObjParams.enabled = true;
-                                    g_uiStdObjParams.boneId = BONE_R_THIGH;
-                                }
                             }
 
                             OrcUiCheckbox("std_obj_show", T(OrcTextId::Show), &g_uiStdObjParams.enabled);
@@ -985,58 +1024,65 @@ void OrcUiDraw() {
                             if (OrcUiDragFloat("std_orz", T(OrcTextId::RotationZ), &rzd, 0.5f, -180.0f, 180.0f, "%.1f")) g_uiStdObjParams.rz = rzd * D2R;
 
                             OrcUiDragFloat("std_osc", T(OrcTextId::Scale), &g_uiStdObjParams.scale, 0.01f, 0.05f, 10.0f, "%.3f");
-                            UiDragFloat3("std_oscxyz", T(OrcTextId::ScaleXyz), &g_uiStdObjParams.scaleX, 0.01f, 0.05f, 10.0f, "%.3f");
+                            float scale[] = {g_uiStdObjParams.scaleX, g_uiStdObjParams.scaleY, g_uiStdObjParams.scaleZ};
+                            if (UiDragFloat3("std_oscxyz", T(OrcTextId::ScaleXyz), scale, 0.01f, 0.05f, 10.0f, "%.3f")) {
+                                g_uiStdObjParams.scaleX = scale[0];
+                                g_uiStdObjParams.scaleY = scale[1];
+                                g_uiStdObjParams.scaleZ = scale[2];
+                            }
 
                             WeaponFilterEditorParams(g_uiStdObjParams);
 
                             ImGui::Separator();
-                            if (OrcUiButtonFullWidth(T(OrcTextId::SaveStandardObjectSkinSection))) {
-                                SaveStandardObjectSkinParamsToIni(obj.modelId, obj.slot, pedSkins[(size_t)g_uiStdObjectSkinListIdx].first.c_str(), g_uiStdObjParams);
-                                g_livePreviewStandardObjectActive = false;
-                            }
-                            if (OrcUiButtonFullWidth(T(OrcTextId::RemoveFromList))) {
-                                RemoveStandardObjectSlot((size_t)g_uiStdObjectIdx);
+                            static OrcUiWriteFeedback saveFeedback;
+                            if (OrcUiButtonFullWidth(T(OrcTextId::SaveStandardObjectSkinSection)))
+                                saveFeedback.Report(SaveStandardObjectSkinParamsToIni(obj.modelId, obj.slot,
+                                    pedSkins[(size_t)g_uiStdObjectSkinListIdx].first.c_str(), g_uiStdObjParams));
+                            saveFeedback.Draw();
+                            g_livePreviewStandardObjectActive = true;
+                            g_livePreviewStandardObjectModelId = obj.modelId;
+                            g_livePreviewStandardObjectSlot = obj.slot;
+                            g_livePreviewStandardObjectSkinDff = pedSkins[(size_t)g_uiStdObjectSkinListIdx].first;
+                            g_livePreviewStandardObjectParams = g_uiStdObjParams;
+                        }
+
+                        static bool removeFailed = false;
+                        if (OrcUiButtonFullWidth(T(OrcTextId::RemoveFromList))) {
+                            removeFailed = !RemoveStandardObjectSlot((size_t)g_uiStdObjectIdx);
+                            if (!removeFailed) {
                                 if (g_uiStdObjectIdx >= (int)g_standardObjects.size())
                                     g_uiStdObjectIdx = (int)g_standardObjects.size() - 1;
                                 g_uiStdObjParamsLoaded = false;
-                                if (g_standardObjects.empty())
-                                    g_livePreviewStandardObjectActive = false;
-                            }
-
-                            if (!g_standardObjects.empty()) {
-                                const StandardObjectSlotCfg& liveObj = g_standardObjects[(size_t)std::max(0, g_uiStdObjectIdx)];
-                                g_livePreviewStandardObjectActive = true;
-                                g_livePreviewStandardObjectModelId = liveObj.modelId;
-                                g_livePreviewStandardObjectSlot = liveObj.slot;
-                                g_livePreviewStandardObjectSkinDff = pedSkins[(size_t)g_uiStdObjectSkinListIdx].first;
-                                g_livePreviewStandardObjectParams = g_uiStdObjParams;
+                                g_livePreviewStandardObjectActive = false;
                             }
                         }
+                        if (removeFailed)
+                            ImGui::TextWrapped("%s", T(OrcTextId::FileWriteFailed));
                     }
 
-                    ImGui::EndTabItem();
+                    OrcUiEndTabItem();
                 }
 
                 ImGui::EndTabBar();
             }
-            ImGui::EndTabItem();
+            OrcUiEndTabItem(false);
         }
 
         // ------------------------------------------------------------------
         // Skins
         // ------------------------------------------------------------------
-        if (ImGui::BeginTabItem(T(OrcTextId::TabSkins))) {
-            if (ImGui::BeginTabBar("OrcOutFitSkinSubTabs", ImGuiTabBarFlags_None)) {
-                if (ImGui::BeginTabItem(T(OrcTextId::TabCustomSkins))) {
+        if (OrcUiBeginTabItem(OrcTextId::TabSkins, false)) {
+            if (ImGui::BeginTabBar("OrcOutFitSkinSubTabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+                if (OrcUiBeginTabItem(OrcTextId::TabCustomSkins)) {
                     ImGui::TextWrapped("%s", g_gameSkinDir);
                     ImGui::Separator();
                     ImGui::TextWrapped("%s", T(OrcTextId::CustomSkinsHint));
 
                     const bool usingCustom = g_skinSelectedSource == SKIN_SELECTED_CUSTOM;
                     if (g_customSkins.empty()) {
-                        ImGui::TextDisabled("%s", T(OrcTextId::NoDffSkinsFolder));
+                        OrcUiTextDisabledWrapped(T(OrcTextId::NoDffSkinsFolder));
                         if (usingCustom && !g_skinSelectedName.empty()) {
-                            ImGui::TextDisabled("%s", OrcFormat(
+                            OrcUiTextDisabledWrapped(OrcFormat(
                                 OrcTextId::SavedSkinMissingFormat, g_skinSelectedName.c_str()).c_str());
                         }
                     } else {
@@ -1061,7 +1107,7 @@ void OrcUiDraw() {
                                     OrcTextId::SelectedSkinFormat,
                                     g_customSkins[(size_t)idx].name.c_str()).c_str());
                             } else {
-                                ImGui::TextDisabled("%s", OrcFormat(
+                                OrcUiTextDisabledWrapped(OrcFormat(
                                     OrcTextId::SavedSkinMissingFormat,
                                     g_skinSelectedName.c_str()).c_str());
                             }
@@ -1090,12 +1136,12 @@ void OrcUiDraw() {
                                         g_uiSkinIdx = i;
                                         g_skinSelectedName = g_customSkins[(size_t)i].name;
                                         g_skinSelectedSource = SKIN_SELECTED_CUSTOM;
-                                        OrcUiSaveMainIniDebounced();
+                                        SaveMainIni();
                                     }
                                     OrcUiFocusSelectedComboRow(selected, popupAppearing);
                                 }
                                 if (!anyMatch)
-                                    ImGui::TextDisabled("%s", T(OrcTextId::NoSkinsMatchSearch));
+                                    OrcUiTextDisabledWrapped(T(OrcTextId::NoSkinsMatchSearch));
                                 ImGui::EndCombo();
                             }
                             OrcUiEndControlRow();
@@ -1118,26 +1164,30 @@ void OrcUiDraw() {
                             InvalidateCustomSkinLookupCache();
                         }
                         ImGui::EndDisabled();
+                        static OrcUiWriteFeedback saveFeedback;
                         if (OrcUiButtonFullWidth(T(OrcTextId::SaveSkinIni)))
-                            SaveSkinCfgToIni(skin);
+                            saveFeedback.Report(SaveSkinCfgToIni(skin));
+                        saveFeedback.Draw();
                     }
 
                     ImGui::Separator();
-                    bool sm = false, rs = false;
-                    OrcUiButtonPair(T(OrcTextId::SaveSkinModeSelection), T(OrcTextId::RescanSkins), &sm, &rs);
-                    if (sm) SaveSkinModeIni();
-                    if (rs) DiscoverCustomSkins();
-                    ImGui::EndTabItem();
+                    static OrcUiWriteFeedback rescanFeedback;
+                    if (OrcUiButtonFullWidth(T(OrcTextId::RescanSkins))) {
+                        rescanFeedback.Report(DiscoverCustomSkins()
+                            ? OrcTextId::CustomSkinsRescanned : OrcTextId::CustomSkinsRescanFailed);
+                    }
+                    rescanFeedback.Draw();
+                    OrcUiEndTabItem();
                 }
 
-                if (ImGui::BeginTabItem(T(OrcTextId::TabStandardSkins))) {
+                if (OrcUiBeginTabItem(OrcTextId::TabStandardSkins)) {
                     ImGui::TextWrapped("%s", T(OrcTextId::StandardSkinsHint));
                     ImGui::Separator();
 
                     std::vector<std::pair<std::string, int>> pedSkins;
                     OrcCollectPedSkins(pedSkins);
                     if (pedSkins.empty()) {
-                        ImGui::TextDisabled("%s", T(OrcTextId::NoPedModelsInCacheReconnect));
+                        OrcUiTextDisabledWrapped(T(OrcTextId::NoPedModelsInCacheReconnect));
                     } else {
                         const int savedStdIdx = OrcUiFindPedSkinIndexByModelId(pedSkins, g_standardSkinSelectedModelId);
                         if (savedStdIdx >= 0)
@@ -1165,7 +1215,7 @@ void OrcUiDraw() {
                                     pedSkins[(size_t)idx].second);
                                 ImGui::TextWrapped("%s", OrcFormat(OrcTextId::SelectedSkinFormat, savedLbl).c_str());
                             } else {
-                                ImGui::TextDisabled("%s", OrcFormat(
+                                OrcUiTextDisabledWrapped(OrcFormat(
                                     OrcTextId::SavedStandardSkinMissingFormat,
                                     g_standardSkinSelectedModelId).c_str());
                             }
@@ -1203,7 +1253,7 @@ void OrcUiDraw() {
                                         g_skinSelectedSource = SKIN_SELECTED_STANDARD;
                                         g_uiStdSkinEditModelId = -1;
                                         cur = pedSkins[(size_t)g_uiStdSkinListIdx];
-                                        OrcUiSaveMainIniDebounced();
+                                        SaveMainIni();
                                     }
                                     OrcUiFocusSelectedComboRow(sel, popupAppearing);
                                     if (onPlayer) {
@@ -1214,7 +1264,7 @@ void OrcUiDraw() {
                                     }
                                 }
                                 if (!anyMatch)
-                                    ImGui::TextDisabled("%s", T(OrcTextId::NoSkinsMatchSearch));
+                                    OrcUiTextDisabledWrapped(T(OrcTextId::NoSkinsMatchSearch));
                                 ImGui::EndCombo();
                             }
                             OrcUiEndControlRow();
@@ -1227,12 +1277,12 @@ void OrcUiDraw() {
                             if (ImGui::BeginCombo("##value", T(sourceLabels[g_skinSelectedSource]))) {
                                 if (ImGui::Selectable(T(OrcTextId::SelectedCustomSkin), g_skinSelectedSource == SKIN_SELECTED_CUSTOM)) {
                                     g_skinSelectedSource = SKIN_SELECTED_CUSTOM;
-                                    OrcUiSaveMainIniDebounced();
+                                    SaveMainIni();
                                 }
                                 if (ImGui::Selectable(T(OrcTextId::SelectedStandardSkin), g_skinSelectedSource == SKIN_SELECTED_STANDARD)) {
                                     g_skinSelectedSource = SKIN_SELECTED_STANDARD;
                                     g_standardSkinSelectedModelId = cur.second;
-                                    OrcUiSaveMainIniDebounced();
+                                    SaveMainIni();
                                 }
                                 ImGui::EndCombo();
                             }
@@ -1264,61 +1314,82 @@ void OrcUiDraw() {
                             if (OrcUiButtonFullWidth(T(OrcTextId::WearThisSkin))) {
                                 OrcApplyLocalPlayerModelById(cur.second);
                             }
+                            static OrcUiWriteFeedback saveFeedback;
                             if (OrcUiButtonFullWidth(T(OrcTextId::SaveSkinIni)))
-                                SaveStandardSkinCfgToIni(*skin);
+                                saveFeedback.Report(SaveStandardSkinCfgToIni(*skin));
+                            saveFeedback.Draw();
                         }
                     }
 
                     ImGui::Separator();
-                    bool sm = false, rs = false;
-                    OrcUiButtonPair(T(OrcTextId::SaveSkinModeSelection), T(OrcTextId::RescanSkins), &sm, &rs);
-                    if (sm) SaveSkinModeIni();
-                    if (rs) LoadStandardSkinsFromIni();
-                    ImGui::EndTabItem();
+                    static OrcTextId reloadStatus = OrcTextId::Count;
+                    static int loadedEntries = 0;
+                    if (OrcUiButtonFullWidth(T(OrcTextId::ReloadStandardSkinBindings))) {
+                        switch (LoadStandardSkinsFromIni()) {
+                        case OrcStandardSkinsLoadResult::Loaded:
+                            loadedEntries = static_cast<int>(g_standardSkins.size());
+                            reloadStatus = OrcTextId::StandardSkinBindingsLoadedFormat;
+                            break;
+                        case OrcStandardSkinsLoadResult::Missing:
+                            reloadStatus = OrcTextId::StandardSkinBindingsMissing;
+                            break;
+                        case OrcStandardSkinsLoadResult::Failed:
+                            reloadStatus = OrcTextId::StandardSkinBindingsReloadFailed;
+                            break;
+                        }
+                    }
+                    if (reloadStatus == OrcTextId::StandardSkinBindingsLoadedFormat)
+                        ImGui::TextWrapped(T(reloadStatus), loadedEntries);
+                    else if (reloadStatus != OrcTextId::Count)
+                        ImGui::TextWrapped("%s", T(reloadStatus));
+                    OrcUiEndTabItem();
                 }
 
-                if (ImGui::BeginTabItem(T(OrcTextId::TabRandomSkins))) {
-                    OrcUiCheckbox("enable_random_skins", T(OrcTextId::EnableRandomSkins), &g_skinRandomFromPools);
-                    OrcUiCheckbox("skin_random_include_vanilla", T(OrcTextId::SkinRandomIncludeVanilla), &g_skinRandomIncludeVanilla);
-                    OrcUiComboRandomPickMode("random_skin_pick_mode", &g_skinRandomPickMode);
+                if (OrcUiBeginTabItem(OrcTextId::TabRandomSkins)) {
+                    bool mainChanged = OrcUiCheckbox("enable_random_skins", T(OrcTextId::EnableRandomSkins), &g_skinRandomFromPools);
+                    mainChanged |= OrcUiCheckbox("skin_random_include_vanilla", T(OrcTextId::SkinRandomIncludeVanilla), &g_skinRandomIncludeVanilla);
+                    mainChanged |= OrcUiComboRandomPickMode("random_skin_pick_mode", &g_skinRandomPickMode);
+                    if (mainChanged)
+                        SaveMainIni();
                     ImGui::TextWrapped("%s", T(OrcTextId::RandomSkinsHint));
                     ImGui::TextWrapped("%s", T(OrcTextId::SkinRandomIncludeVanillaHint));
-                    ImGui::Text("%s", OrcFormat(OrcTextId::RandomSkinPoolsFormat, g_skinRandomPoolModels, g_skinRandomPoolVariants).c_str());
+                    static OrcTextId rescanStatus = OrcTextId::Count;
+                    if (OrcUiButtonFullWidth(T(OrcTextId::RescanRandomSkinPools))) {
+                        rescanStatus = OrcRescanRandomSkinPools()
+                            ? OrcTextId::RandomSkinPoolsRescanned : OrcTextId::RandomSkinPoolsRescanFailed;
+                    }
+                    if (rescanStatus != OrcTextId::Count)
+                        ImGui::TextWrapped("%s", T(rescanStatus));
+                    ImGui::Text(T(OrcTextId::RandomSkinPoolsFormat), g_skinRandomPoolModels, g_skinRandomPoolVariants);
 
-                    std::vector<SkinRandomPoolInfo> pools;
-                    OrcCollectRandomSkinPools(pools);
+                    const auto& pools = OrcGetRandomSkinPools();
                     if (!pools.empty()) {
                         if (ImGui::BeginChild("##random_skin_pools", ImVec2(UiContentWidth(), OrcUiScaled(150.0f)), true)) {
-                            for (const auto& pool : pools) {
-                                ImGui::Text("%s", OrcFormat(
-                                    OrcTextId::RandomSkinPoolRowFormat,
-                                    pool.dffName.c_str(),
-                                    pool.variants).c_str());
+                            ImGuiListClipper clipper;
+                            clipper.Begin(static_cast<int>(pools.size()));
+                            while (clipper.Step()) {
+                                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                                    const auto& pool = pools[static_cast<size_t>(i)];
+                                    ImGui::Text(T(OrcTextId::RandomSkinPoolRowFormat), pool.dffName.c_str(), pool.variants);
+                                }
                             }
                         }
                         ImGui::EndChild();
                     }
 
-                    bool sm = false, rs = false;
-                    OrcUiButtonPair(T(OrcTextId::SaveSkinModeSelection), T(OrcTextId::RescanSkins), &sm, &rs);
-                    if (sm) SaveSkinModeIni();
-                    if (rs) {
-                        DiscoverCustomSkins();
-                        LoadStandardSkinsFromIni();
-                    }
-                    ImGui::EndTabItem();
+                    OrcUiEndTabItem();
                 }
 
-                if (ImGui::BeginTabItem(T(OrcTextId::TabTexture))) {
-                    OrcUiCheckbox("enable_texture_remaps", T(OrcTextId::EnableTextureRemaps), &g_skinTextureRemapEnabled);
+                if (OrcUiBeginTabItem(OrcTextId::TabTexture)) {
+                    bool mainChanged = OrcUiCheckbox("enable_texture_remaps", T(OrcTextId::EnableTextureRemaps), &g_skinTextureRemapEnabled);
                     const bool textureNickUiOff = samp_bridge::IsSampPresent() && !samp_bridge::IsSampBuildKnown();
                     if (textureNickUiOff)
                         ImGui::TextWrapped("%s", T(OrcTextId::UnsupportedSampTextureNickBinding));
                     ImGui::BeginDisabled(textureNickUiOff);
-                    OrcUiCheckbox("texture_nick_binding", T(OrcTextId::TextureNickBinding), &g_skinTextureRemapNickMode);
-                    OrcUiCheckbox("texture_auto_nick_binding", T(OrcTextId::TextureAutoNickBinding), &g_skinTextureRemapAutoNickMode);
+                    mainChanged |= OrcUiCheckbox("texture_nick_binding", T(OrcTextId::TextureNickBinding), &g_skinTextureRemapNickMode);
+                    mainChanged |= OrcUiCheckbox("texture_auto_nick_binding", T(OrcTextId::TextureAutoNickBinding), &g_skinTextureRemapAutoNickMode);
                     ImGui::EndDisabled();
-                    OrcUiComboRandomPickMode("texture_pick_mode", &g_skinTextureRemapPickMode);
+                    mainChanged |= OrcUiComboRandomPickMode("texture_pick_mode", &g_skinTextureRemapPickMode);
                     const OrcTextId randomModeNames[] = { OrcTextId::RandomModePerTexture, OrcTextId::RandomModeLinkedVariant };
                     if (g_skinTextureRemapRandomMode < TEXTURE_REMAP_RANDOM_PER_TEXTURE ||
                         g_skinTextureRemapRandomMode > TEXTURE_REMAP_RANDOM_LINKED_VARIANT) {
@@ -1327,28 +1398,33 @@ void OrcUiDraw() {
                     if (OrcUiBeginControlRow("texture_random_mode", T(OrcTextId::RandomMode))) {
                         if (ImGui::BeginCombo("##value", T(randomModeNames[g_skinTextureRemapRandomMode]))) {
                             for (int i = TEXTURE_REMAP_RANDOM_PER_TEXTURE; i <= TEXTURE_REMAP_RANDOM_LINKED_VARIANT; ++i) {
-                                if (ImGui::Selectable(T(randomModeNames[i]), g_skinTextureRemapRandomMode == i))
+                                if (ImGui::Selectable(T(randomModeNames[i]), g_skinTextureRemapRandomMode == i) &&
+                                    g_skinTextureRemapRandomMode != i) {
                                     g_skinTextureRemapRandomMode = i;
+                                    mainChanged = true;
+                                }
                             }
                             ImGui::EndCombo();
                         }
                         OrcUiEndControlRow();
                     }
                     ImGui::TextWrapped("%s", T(OrcTextId::TextureRemapHint));
-                    if (OrcUiButtonFullWidth(T(OrcTextId::SaveTextureSettings)))
-                        SaveSkinModeIni();
+                    if (mainChanged)
+                        SaveMainIni();
 
                     ImGui::Separator();
                     TextureRemapPedInfo localInfo;
                     if (!OrcGetLocalPedTextureRemaps(localInfo)) {
-                        ImGui::TextDisabled("%s", T(OrcTextId::NoLocalPedYet));
+                        OrcUiTextDisabledWrapped(T(OrcTextId::NoLocalPedYet));
                     } else {
                         const char* dff = localInfo.dffName.empty() ? "?" : localInfo.dffName.c_str();
                         ImGui::Text("%s", OrcFormat(OrcTextId::LocalPedFormat, dff, localInfo.modelId).c_str());
                         ImGui::Text("%s", OrcFormat(OrcTextId::TxdSlotFormat, localInfo.txdIndex).c_str());
 
                         bool randomize = false, original = false;
+                        ImGui::BeginDisabled(localInfo.slots.empty());
                         OrcUiButtonPair(T(OrcTextId::RandomizeLocal), T(OrcTextId::OriginalTextures), &randomize, &original);
+                        ImGui::EndDisabled();
                         if (randomize) {
                             OrcRandomizeLocalPedTextureRemaps();
                             OrcGetLocalPedTextureRemaps(localInfo);
@@ -1359,7 +1435,7 @@ void OrcUiDraw() {
                         }
 
                         if (localInfo.slots.empty()) {
-                            ImGui::TextDisabled("%s", T(OrcTextId::NoRemapTexturesFound));
+                            OrcUiTextDisabledWrapped(T(OrcTextId::NoRemapTexturesFound));
                         } else {
                             for (int i = 0; i < (int)localInfo.slots.size(); ++i) {
                                 const TextureRemapSlotInfo& slot = localInfo.slots[(size_t)i];
@@ -1394,8 +1470,15 @@ void OrcUiDraw() {
                         UiInputTextWithHint("texturenicks", T(OrcTextId::NickBinding), T(OrcTextId::NickPlaceholder), g_uiTextureNickBuf, IM_ARRAYSIZE(g_uiTextureNickBuf));
                         bool saveBind = false, reloadBind = false;
                         OrcUiButtonPair(T(OrcTextId::SaveCurrentTextureBinding), T(OrcTextId::ReloadTextureBindings), &saveBind, &reloadBind);
-                        if (saveBind)
-                            OrcSaveLocalPedTextureRemapNickBinding(g_uiTextureNickBuf);
+                        static OrcUiWriteFeedback bindingFeedback;
+                        if (saveBind) {
+                            if (ParseNickCsv(g_uiTextureNickBuf).empty())
+                                bindingFeedback.Report(OrcTextId::TextureBindingNeedsNick);
+                            else if (localInfo.slots.empty())
+                                bindingFeedback.Report(OrcTextId::NoRemapTexturesFound);
+                            else
+                                bindingFeedback.Report(OrcSaveLocalPedTextureRemapNickBinding(g_uiTextureNickBuf));
+                        }
                         if (reloadBind)
                             OrcReloadTextureRemapNickBindings();
 
@@ -1404,94 +1487,102 @@ void OrcUiDraw() {
                         ImGui::Text("%s", OrcFormat(OrcTextId::TextureNickBindingsCountFormat, (int)bindings.size()).c_str());
                         int deleteBindingId = -1;
                         for (const auto& binding : bindings) {
-                            ImGui::Text("%s", OrcFormat(
+                            const std::string label = OrcFormat(
                                 OrcTextId::TextureBindingRowFormat,
                                 binding.id,
                                 binding.nickListCsv.empty() ? "?" : binding.nickListCsv.c_str(),
-                                binding.slotCount).c_str());
-                            ImGui::SameLine();
-                            char deleteId[64];
-                            _snprintf_s(deleteId, _TRUNCATE, "%s##texnick%d", T(OrcTextId::Delete), binding.id);
-                            if (ImGui::SmallButton(deleteId))
-                                deleteBindingId = binding.id;
+                                binding.slotCount);
+                            ImGui::PushID(binding.id);
+                            if (OrcUiBeginControlRow("texture_binding", label.c_str())) {
+                                if (ImGui::SmallButton(T(OrcTextId::Delete)))
+                                    deleteBindingId = binding.id;
+                                OrcUiEndControlRow();
+                            }
+                            ImGui::PopID();
                         }
                         if (deleteBindingId >= 0)
-                            OrcDeleteLocalPedTextureRemapNickBinding(deleteBindingId);
+                            bindingFeedback.Report(OrcDeleteLocalPedTextureRemapNickBinding(deleteBindingId)
+                                ? OrcTextId::TextureBindingDeleted : OrcTextId::FileWriteFailed);
+                        bindingFeedback.Draw();
                     }
 
                     ImGui::Separator();
                     std::vector<TextureRemapModelStats> known;
                     OrcCollectPedTextureRemapStats(known);
                     ImGui::Text("%s", OrcFormat(OrcTextId::KnownRemapPedModelsFormat, (int)known.size()).c_str());
-                    if (!known.empty() && ImGui::BeginChild("##texture_known_models", ImVec2(UiContentWidth(), OrcUiScaled(110.0f)), true)) {
-                        for (const auto& info : known) {
-                            const char* dff = info.dffName.empty() ? "?" : info.dffName.c_str();
-                            ImGui::Text("%s", OrcFormat(
-                                OrcTextId::TextureStatsFormat,
-                                dff,
-                                info.modelId,
-                                info.totalRemapTextures,
-                                info.slotCount).c_str());
+                    if (!known.empty()) {
+                        if (ImGui::BeginChild("##texture_known_models", ImVec2(UiContentWidth(), OrcUiScaled(110.0f)), ImGuiChildFlags_Borders)) {
+                            for (const auto& info : known) {
+                                const char* dff = info.dffName.empty() ? "?" : info.dffName.c_str();
+                                ImGui::Text("%s", OrcFormat(
+                                    OrcTextId::TextureStatsFormat,
+                                    dff,
+                                    info.modelId,
+                                    info.totalRemapTextures,
+                                    info.slotCount).c_str());
+                            }
                         }
                         ImGui::EndChild();
                     }
 
-                    ImGui::EndTabItem();
+                    OrcUiEndTabItem();
                 }
 
                 ImGui::EndTabBar();
             }
-            ImGui::EndTabItem();
+            OrcUiEndTabItem(false);
         }
 
         // ------------------------------------------------------------------
         // Settings
         // ------------------------------------------------------------------
-        if (ImGui::BeginTabItem(T(OrcTextId::TabSettings))) {
+        if (OrcUiBeginTabItem(OrcTextId::TabSettings)) {
             OrcUiLanguageSelector("language");
 
             ImGui::Separator();
             ImGui::TextUnformatted(T(OrcTextId::Interface));
-            OrcUiCheckbox("ui_auto_scale", T(OrcTextId::UiAutoScale), &g_uiAutoScale);
-            if (UiSliderFloat("ui_scale", T(OrcTextId::UiScale), &g_uiScale, 0.75f, 1.60f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
-                g_uiScale = std::min(1.60f, std::max(0.75f, g_uiScale));
+            bool mainChanged = OrcUiCheckbox("ui_auto_scale", T(OrcTextId::UiAutoScale), &g_uiAutoScale);
+            mainChanged |= UiSliderFloat("ui_scale", T(OrcTextId::UiScale), &g_uiScale, 0.75f, 1.60f, "%.2f",
+                ImGuiSliderFlags_AlwaysClamp);
             int fontSize = static_cast<int>(std::round(g_uiFontSize));
             if (UiSliderInt("ui_font_size", T(OrcTextId::UiFontSize), &fontSize, 13, 22, "%d", ImGuiSliderFlags_AlwaysClamp)) {
                 g_uiFontSize = static_cast<float>(fontSize);
+                mainChanged = true;
             }
 
             ImGui::Separator();
             ImGui::TextUnformatted(T(OrcTextId::Activation));
-            static char actKeyBuf[32] = "F7";
-            static bool actKeyBufInited = false;
-            if (!actKeyBufInited) {
+            static char actKeyBuf[32] = {};
+            static int actKeyActiveFrame = -1;
+            const int previousFrame = ImGui::GetFrameCount() - 1;
+            if (actKeyActiveFrame != previousFrame)
                 _snprintf_s(actKeyBuf, _TRUNCATE, "%s", VkToString(g_activationVk));
-                actKeyBufInited = true;
-            }
-            if (UiInputTextWithHelp("actkey", T(OrcTextId::ToggleKey), T(OrcTextId::ToggleKeyHelp), actKeyBuf, sizeof(actKeyBuf), ImGuiInputTextFlags_CharsNoBlank)) {
+            if (UiInputTextWithHelp("actkey", T(OrcTextId::ToggleKey), T(OrcTextId::ToggleKeyHelp), actKeyBuf,
+                    sizeof(actKeyBuf), actKeyActiveFrame, ImGuiInputTextFlags_CharsNoBlank)) {
                 g_activationVk = ParseActivationVk(actKeyBuf);
                 RefreshActivationRouting();
+                mainChanged = true;
             }
 
             static char cmdBuf[96] = {};
-            if (cmdBuf[0] == 0)
+            static int cmdActiveFrame = -1;
+            if (cmdActiveFrame != previousFrame)
                 _snprintf_s(cmdBuf, _TRUNCATE, "%s", g_toggleCommand.c_str());
-            if (UiInputText("cmd", T(OrcTextId::ChatCommand), cmdBuf, sizeof(cmdBuf))) {
-                g_toggleCommand = cmdBuf;
-                if (!g_toggleCommand.empty() && g_toggleCommand[0] != '/')
-                    g_toggleCommand.insert(g_toggleCommand.begin(), '/');
+            if (UiInputText("cmd", T(OrcTextId::ChatCommand), cmdBuf, sizeof(cmdBuf), cmdActiveFrame)) {
+                OrcSetToggleCommand(cmdBuf);
+                mainChanged = true;
             }
-            if (OrcUiCheckbox("samp_allow_toggle_key", T(OrcTextId::SampAllowToggleKey), &g_sampAllowActivationKey))
+            if (OrcUiCheckbox("samp_allow_toggle_key", T(OrcTextId::SampAllowToggleKey), &g_sampAllowActivationKey)) {
                 RefreshActivationRouting();
+                mainChanged = true;
+            }
 
             ImGui::Separator();
-            if (OrcUiButtonFullWidth(T(OrcTextId::SaveSettings))) {
+            if (mainChanged)
                 SaveMainIni();
-                RefreshActivationRouting();
-                OrcLogInfo("UI: saved settings");
-            }
+            OrcUiDrawMainIniStatus();
 
-            ImGui::EndTabItem();
+            OrcUiEndTabItem();
         }
 
         ImGui::EndTabBar();

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "plugin.h"
@@ -38,7 +39,7 @@ struct SampVersionInfo {
     std::uint32_t sendCommandOffset;
     std::uint32_t getPlayerPoolOffset;
     std::uint32_t getNameByIdOffset;
-    std::uint32_t localPlayerIdOffset;
+    std::uint32_t localPlayerIdOffset; // Zero is a valid pool offset in R2 and DL-R1.
     std::uint32_t idFindOffset;
     std::uint32_t refGameOffset;
     std::uint32_t setCursorModeOffset;
@@ -73,7 +74,7 @@ struct RuntimeState {
     const SampVersionInfo* version = nullptr;
     bool commandHookInstalled = false;
     SampSendCommandFn originalSendCommand = nullptr;
-    const char* command = nullptr;
+    std::string command = "/orcoutfit";
     ToggleCallback onToggle = nullptr;
     bool minHookInitialized = false;
     bool ownsMinHookInit = false;
@@ -127,7 +128,7 @@ const SampVersionInfo* DetectSampVersion(HMODULE sampModule) {
 }
 
 void __fastcall SendCommandDetour(void* thisPtr, void* /*edx*/, const char* text) {
-    if (text && g_state.command && StrEqualNoCase(text, g_state.command)) {
+    if (text && !g_state.command.empty() && StrEqualNoCase(text, g_state.command.c_str())) {
         if (g_state.onToggle) g_state.onToggle();
         return;
     }
@@ -138,8 +139,11 @@ void __fastcall SendCommandDetour(void* thisPtr, void* /*edx*/, const char* text
 
 } // namespace
 
-void Poll(const char* command, ToggleCallback onToggle) {
-    g_state.command = command;
+void SetToggleCommand(const char* command) {
+    g_state.command = command ? command : "";
+}
+
+void Poll(ToggleCallback onToggle) {
     g_state.onToggle = onToggle;
     if (g_state.commandHookInstalled) return;
 
@@ -269,30 +273,20 @@ bool GetPedNickname(const void* gtaPed, char* outName, int outNameLen, bool* isL
         void* playerPool = getPlayerPool(netGame);
         if (!playerPool) return false;
 
-        auto idFind = reinterpret_cast<IdFindFn>(g_state.base + g_state.version->idFindOffset);
-        unsigned short id = idFind(playerPool, gtaPed);
-        // IdFind often fails for the GTA local player ped pointer on some clients; use pool local id.
-        if (id == 0xFFFF && g_state.version->localPlayerIdOffset != 0) {
-            CPlayerPed* local = FindPlayerPed(0);
-            if (local && gtaPed == local) {
-                id = *reinterpret_cast<unsigned short*>(
-                    reinterpret_cast<std::uint8_t*>(playerPool) + g_state.version->localPlayerIdOffset);
-            }
-        }
+        // IdFind only scans the remote slots. Read the local slot directly for the local GTA ped.
+        const bool localPed = gtaPed == FindPlayerPed(0);
+        const auto idFind = reinterpret_cast<IdFindFn>(g_state.base + g_state.version->idFindOffset);
+        const unsigned short id = localPed
+            ? *reinterpret_cast<const unsigned short*>(
+                reinterpret_cast<const std::uint8_t*>(playerPool) + g_state.version->localPlayerIdOffset)
+            : idFind(playerPool, gtaPed);
         if (id == 0xFFFF) return false;
 
         auto getNameById = reinterpret_cast<GetNameByIdFn>(g_state.base + g_state.version->getNameByIdOffset);
         const char* name = getNameById(playerPool, (unsigned int)id);
         if (!name || !name[0]) return false;
 
-        if (isLocal) {
-            unsigned short localId = 0xFFFF;
-            if (g_state.version->localPlayerIdOffset != 0) {
-                localId = *reinterpret_cast<unsigned short*>(
-                    reinterpret_cast<std::uint8_t*>(playerPool) + g_state.version->localPlayerIdOffset);
-            }
-            *isLocal = (localId != 0xFFFF && localId == id);
-        }
+        if (isLocal) *isLocal = localPed;
         if (outName && outNameLen > 1) {
             lstrcpynA(outName, name, outNameLen);
             TrimSampNameInPlace(outName);
@@ -355,6 +349,10 @@ void SyncSampOverlayCursor(bool wantUiCursor) {
             s_cursorExLogged = true;
         }
     }
+}
+
+void RelinquishSampOverlayCursor() {
+    ResetOverlayCursorCache();
 }
 
 bool IsSampChatOpen() {
@@ -420,7 +418,7 @@ void Shutdown() {
     g_state.version = nullptr;
     g_state.base = 0;
     g_state.module = nullptr;
-    g_state.command = nullptr;
+    g_state.command.clear();
     g_state.onToggle = nullptr;
 
     if (g_state.ownsMinHookInit)

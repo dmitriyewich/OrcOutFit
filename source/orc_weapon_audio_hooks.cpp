@@ -182,7 +182,7 @@ static bool OrcTryCustomWeaponFire(const OrcWeaponAudioStemContext& ctx, eWeapon
     CAEWeaponAudioEntity* self = nullptr) {
     const OrcWeaponSpatial spatial = OrcWeaponAudioSpatialForPed(ctx.ped);
     const bool world = spatial == OrcWeaponSpatial::WorldAtPed;
-    const bool useNativeCadence = self && world &&
+    const bool useNativeCadence = self &&
         ((weaponType >= WEAPONTYPE_PISTOL && weaponType <= WEAPONTYPE_SNIPERRIFLE) || weaponType == WEAPONTYPE_DETONATOR);
     const uint32_t now = useNativeCadence ? CTimer::m_snTimeInMilliseconds : 0;
     // PlayGunSounds coalesces repeated events from the same audio entity for 25 ms.
@@ -287,9 +287,15 @@ static bool OrcTryReplaceFire(CAEWeaponAudioEntity* self, eWeaponType weaponType
     CPed* ped = OrcWeaponAudioPedFromPhysical(entity);
     if (!ped)
         ped = OrcWeaponAudioPedFromWeaponAudio(self);
-    OrcWeaponAudioStemContext ctx;
-    if (!ped || !OrcWeaponAudioTryBuildStemContext(ped, static_cast<int>(weaponType), ctx))
+    if (!ped)
         return false;
+
+    OrcWeaponAudioStemContext ctx;
+    if (!OrcWeaponAudioTryBuildStemContext(ped, static_cast<int>(weaponType), ctx)) {
+        if (minigun)
+            OrcWeaponAudioStopMinigunLoopForPed(ped);
+        return false;
+    }
 
     if (minigun) {
         if (OrcWeaponAudioTryHandleMinigunEvent(ctx, self, audioEventId))
@@ -427,8 +433,18 @@ AudioHook g_audioHooks[] = {
         reinterpret_cast<void*>(&HandlePedSwing_Detour), reinterpret_cast<void**>(&g_HandlePedSwing_Orig)},
 };
 
-AudioHook g_arizonaHook = {0, "Arizona WeaponFire", {0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xED, 0x5F},
+AudioHook g_arizonaHook = {0, "Arizona WeaponFire", {},
     reinterpret_cast<void*>(&ArizonaWeaponFire_Detour), reinterpret_cast<void**>(&g_ArizonaWeaponFire_Orig)};
+
+struct ArizonaFireLayout {
+    uintptr_t entryRva;
+    uintptr_t exceptionHandlerRva;
+};
+
+constexpr ArizonaFireLayout kArizonaFireLayouts[] = {
+    {0x3B070, 0x16E78D},
+    {0x3B300, 0x175FED},
+};
 
 bool MatchesPrologue(const AudioHook& hook) {
     __try {
@@ -481,18 +497,23 @@ bool IsCallTo(uintptr_t site, uintptr_t target) {
     return site + 5u + displacement == target;
 }
 
-bool IsVerifiedArizonaFire(uintptr_t base, uintptr_t target) {
+bool ConfigureVerifiedArizonaFire(uintptr_t base, const ArizonaFireLayout& layout) {
+    const uintptr_t target = base + layout.entryRva;
+    const uintptr_t exceptionHandler = base + layout.exceptionHandlerRva;
+    std::array<uint8_t, 16> expected = {0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0, 0, 0, 0, 0x64, 0xA1, 0, 0, 0, 0};
+    std::memcpy(expected.data() + 6, &exceptionHandler, sizeof(exceptionHandler));
     __try {
         if (!IsCallTo(0x4E6A3D, target) || !IsCallTo(0x4DFAC6, target))
             return false;
-        uint32_t exceptionHandler;
         const auto* code = reinterpret_cast<const uint8_t*>(target);
-        std::memcpy(&exceptionHandler, code + 6, sizeof(exceptionHandler));
-        const uint8_t fsLoad[] = {0x64, 0xA1, 0, 0, 0, 0};
-        return exceptionHandler == base + 0x175FED && std::memcmp(code + 10, fsLoad, sizeof(fsLoad)) == 0;
+        if (std::memcmp(code, expected.data(), expected.size()) != 0)
+            return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+    std::copy_n(expected.begin(), g_arizonaHook.prologue.size(), g_arizonaHook.prologue.begin());
+    g_arizonaHook.address = target;
+    return true;
 }
 
 void ProbeArizonaFire() {
@@ -501,13 +522,14 @@ void ProbeArizonaFire() {
         return;
     g_nextArizonaProbe = now + 1000;
     const auto base = reinterpret_cast<uintptr_t>(g_arizonaCore);
-    const uintptr_t target = base + 0x3B300;
-    if (!IsVerifiedArizonaFire(base, target))
+    for (const ArizonaFireLayout& layout : kArizonaFireLayouts) {
+        if (!ConfigureVerifiedArizonaFire(base, layout))
+            continue;
+        g_arizonaCore = nullptr;
+        if (InstallHook(g_arizonaHook))
+            OrcLogInfo("weapon audio: Arizona weapon sound dispatch hooked rva=0x%X", static_cast<unsigned>(layout.entryRva));
         return;
-    g_arizonaCore = nullptr;
-    g_arizonaHook.address = target;
-    if (InstallHook(g_arizonaHook))
-        OrcLogInfo("weapon audio: Arizona weapon sound dispatch hooked");
+    }
 }
 
 void InstallHooks() {

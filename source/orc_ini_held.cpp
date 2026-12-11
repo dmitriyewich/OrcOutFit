@@ -1,5 +1,6 @@
 #include "orc_ini_held.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
@@ -47,7 +48,9 @@ void OrcReadHeldWeaponSectionFromIni(HeldWeaponPoseCfg& h, const OrcIniDocument&
         const std::string s = doc.GetString(section, key, "");
         if (s.empty())
             return def;
-        return static_cast<float>(std::atof(s.c_str()));
+        char* end = nullptr;
+        const float value = std::strtof(s.c_str(), &end);
+        return end != s.c_str() && std::isfinite(value) ? value : def;
     };
 
     h.x = F("HeldOffsetX", h.x);
@@ -59,5 +62,7 @@ void OrcReadHeldWeaponSectionFromIni(HeldWeaponPoseCfg& h, const OrcIniDocument&
     h.rx = rxDeg * D2R;
     h.ry = ryDeg * D2R;
     h.rz = rzDeg * D2R;
-    h.scale = F("HeldScale", h.scale);
+    const float scale = F("HeldScale", h.scale);
+    if (scale > 0.0f)
+        h.scale = scale;
 }

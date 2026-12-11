@@ -6,7 +6,8 @@ using ToggleCallback = void(*)();
 
 // Tries to detect SA:MP and install command hook once.
 // Safe to call every frame.
-void Poll(const char* command, ToggleCallback onToggle);
+void Poll(ToggleCallback onToggle);
+void SetToggleCommand(const char* command);
 
 bool IsSampPresent();
 // Известная samp.dll (entry point из списка): чат, ники, SetCursorMode. Иначе — как одиночка.
@@ -19,6 +20,8 @@ bool IsLocalPlayerGtaPed(const void* gtaPed);
 
 // SA:MP CGame::SetCursorMode — как в MyAsiMod: UI → mode 2 (lock cam+control)+true, иначе 0+false.
 void SyncSampOverlayCursor(bool wantUiCursor);
+// A native SA:MP chat or dialog has taken ownership of the cursor.
+void RelinquishSampOverlayCursor();
 
 // SA:MP UI state (только для известных сборок). Для неизвестных сборок / одиночки → false.
 bool IsSampChatOpen();

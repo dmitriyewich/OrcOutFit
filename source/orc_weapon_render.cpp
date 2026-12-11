@@ -488,7 +488,7 @@ bool OrcRenderBodyWeaponObjectWithTextures(CPed* ped,
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (!g_bodyTextureDrawSehLogged) {
             g_bodyTextureDrawSehLogged = true;
-            OrcLogError("weapon body draw SEH ex=0x%08X object=%p; failed instance disabled",
+            OrcLogError("weapon body draw SEH ex=0x%08X object=%p",
                 GetExceptionCode(),
                 object);
         }

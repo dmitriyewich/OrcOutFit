@@ -62,9 +62,14 @@ static bool IniReadWholeFile(const char* path, std::string& out) {
     return true;
 }
 
-static std::vector<std::string> IniSplitLines(const std::string& text) {
+static constexpr char kIniUtf8Bom[] = "\xef\xbb\xbf";
+
+static size_t IniBomSize(const std::string& text) {
+    return text.compare(0, sizeof(kIniUtf8Bom) - 1, kIniUtf8Bom) == 0 ? sizeof(kIniUtf8Bom) - 1 : 0;
+}
+
+static std::vector<std::string> IniSplitLines(const std::string& text, size_t pos) {
     std::vector<std::string> lines;
-    size_t pos = 0;
     while (pos < text.size()) {
         const size_t nl = text.find('\n', pos);
         const size_t end = (nl == std::string::npos) ? text.size() : nl;
@@ -135,10 +140,9 @@ bool OrcWriteTextFileAtomic(const char* path, const std::string& text) {
     IniEnsureDirectoryForFile(path);
 
     char tmp[MAX_PATH] = {};
-    _snprintf_s(tmp, _TRUNCATE, "%s.tmp.%lu.%lu",
-                path,
-                (unsigned long)GetCurrentProcessId(),
-                (unsigned long)GetTickCount());
+    if (_snprintf_s(tmp, _TRUNCATE, "%s.tmp.%lu.%lu",
+            path, (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount()) < 0)
+        return false;
 
     FILE* f = fopen(tmp, "wb");
     if (!f)
@@ -202,11 +206,19 @@ bool OrcIniWriteValues(const char* path, const char* initialTextIfMissing, const
     }
 
     std::string text;
-    if (!IniReadWholeFile(path, text) && initialTextIfMissing)
-        text = initialTextIfMissing;
+    if (!IniReadWholeFile(path, text)) {
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
+            return false;
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            return false;
+        if (initialTextIfMissing)
+            text = initialTextIfMissing;
+    }
 
-    const std::vector<std::string> lines = IniSplitLines(text);
-    std::string out;
+    const size_t bomSize = IniBomSize(text);
+    const std::vector<std::string> lines = IniSplitLines(text, bomSize);
+    std::string out = text.substr(0, bomSize);
     std::string currentSectionLower;
 
     auto appendLine = [&](const std::string& line) {
@@ -271,10 +283,11 @@ bool OrcIniWriteValues(const char* path, const char* initialTextIfMissing, const
     for (PendingValue& p : pending) {
         if (p.written || p.sectionSeen)
             continue;
-        if (!out.empty() && out.back() != '\n')
+        if (out.size() > bomSize) {
+            if (out.back() != '\n')
+                out += '\n';
             out += '\n';
-        if (!out.empty() && out.back() == '\n')
-            out += '\n';
+        }
         out += '[';
         out += p.section;
         out += "]\n";
@@ -292,9 +305,10 @@ bool OrcIniDeleteSection(const char* path, const char* section) {
     if (!IniReadWholeFile(path, text))
         return false;
 
-    const std::vector<std::string> lines = IniSplitLines(text);
+    const size_t bomSize = IniBomSize(text);
+    const std::vector<std::string> lines = IniSplitLines(text, bomSize);
     const std::string target = IniLowerAscii(section);
-    std::string out;
+    std::string out = text.substr(0, bomSize);
     bool skipping = false;
     bool found = false;
 

@@ -89,6 +89,7 @@ struct OrcManagedSound {
 
 struct OrcMinigunLoop {
     int pedRef = 0;
+    const WeaponReplacementAsset* asset = nullptr;
     ALuint source = 0;
     bool spin = false;
     unsigned lastEventTime = 0;
@@ -291,7 +292,7 @@ bool OrcWeaponAudioTryHandleMinigunEvent(const OrcWeaponAudioStemContext& ctx, C
     const auto existing = g_minigunLoops.find(ped);
     if (existing != g_minigunLoops.end()) {
         OrcMinigunLoop& loop = existing->second;
-        if (loop.pedRef == pedRef && loop.spin == spin && OrcWeaponAudioIsLoopSourcePlaying(loop.source)) {
+        if (loop.pedRef == pedRef && loop.asset == ctx.asset && loop.spin == spin && OrcWeaponAudioIsLoopSourcePlaying(loop.source)) {
             loop.lastEventTime = now;
             return true;
         }
@@ -303,9 +304,17 @@ bool OrcWeaponAudioTryHandleMinigunEvent(const OrcWeaponAudioStemContext& ctx, C
     const char* suffix = spin ? "_minigun_barrelspinloop" : "_minigun_fireloop";
     if (!OrcTryStartLoop(ctx, suffix, source))
         return false;
-    g_minigunLoops.emplace(ped, OrcMinigunLoop{pedRef, source, spin, now});
+    g_minigunLoops.emplace(ped, OrcMinigunLoop{pedRef, ctx.asset, source, spin, now});
     OrcLogInfoThrottled(406, 500, "weapon audio: OpenAL minigun %s stem=%s", spin ? "spin" : "fireloop", ctx.stem.c_str());
     return true;
+}
+
+void OrcWeaponAudioStopMinigunLoopForPed(CPed* ped) {
+    const auto it = g_minigunLoops.find(ped);
+    if (it == g_minigunLoops.end())
+        return;
+    OrcWeaponAudioStopLoopSource(it->second.source);
+    g_minigunLoops.erase(it);
 }
 
 void OrcWeaponAudioLoopsStopAll() {
@@ -361,7 +370,7 @@ void OrcWeaponAudioLoopsOnGameProcess() {
         OrcWeaponAudioStopLoopSource(loop.source);
         if (equipped && expired) {
             OrcWeaponAudioStemContext ctx;
-            if (OrcWeaponAudioTryBuildStemContext(ped, WEAPONTYPE_MINIGUN, ctx))
+            if (OrcWeaponAudioTryBuildStemContext(ped, WEAPONTYPE_MINIGUN, ctx) && ctx.asset == loop.asset)
                 OrcWeaponAudioTryPlaySuffix(ctx, "_minigun_barrelspinend", gain, OrcWeaponAudioSpatialForPed(ped));
         }
         it = g_minigunLoops.erase(it);

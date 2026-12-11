@@ -35,6 +35,8 @@ using namespace plugin;
 RenderedWeapon g_rendered[OrcWeaponSlotMax] = {};
 std::unordered_map<int, PedWeaponCache> g_otherPedsRendered;
 
+constexpr DWORD kStockRetryIntervalMs = 1000u;
+
 static int FindFree(RenderedWeapon* arr) {
     for (int i = 0; i < OrcWeaponSlotMax; i++) if (!arr[i].active) return i;
     return -1;
@@ -50,7 +52,7 @@ static RwObject* CreateStockWeaponObject(int modelId, RwMatrix& matrix) {
         static std::unordered_map<int, DWORD> lastRequestMs;
         const DWORD nowMs = GetTickCount();
         const auto it = lastRequestMs.find(modelId);
-        if (it == lastRequestMs.end() || static_cast<DWORD>(nowMs - it->second) >= 1000u) {
+        if (it == lastRequestMs.end() || static_cast<DWORD>(nowMs - it->second) >= kStockRetryIntervalMs) {
             CStreaming::RequestModel(modelId, 0);
             lastRequestMs[modelId] = nowMs;
         }
@@ -97,7 +99,7 @@ static void TryCreateStockInstance(CPed* ped, RenderedWeapon& r, int boneId) {
     const DWORD now = GetTickCount();
     if (r.nextStockRetryMs != 0 && static_cast<LONG>(now - r.nextStockRetryMs) < 0)
         return;
-    r.nextStockRetryMs = now + 1000u;
+    r.nextStockRetryMs = now + kStockRetryIntervalMs;
     const RwMatrix* bone = OrcGetBoneMatrix(ped, boneId);
     if (!bone)
         return;
@@ -290,10 +292,19 @@ void OrcSyncPedWeapons(CPed* ped, RenderedWeapon* arr, const std::vector<char>* 
             continue;
         }
         (r.secondary ? wantedWeapon->hasSecondary : wantedWeapon->hasPrimary) = true;
-        if (r.drawFailed && r.usesReplacementMesh) {
-            OrcDestroyRwObjectInstance(r.rwObject);
+        if (r.drawFailed && (r.usesReplacementMesh || !r.stockDrawRetried)) {
+            if (!r.usesReplacementMesh) {
+                r.stockDrawRetried = true;
+                r.nextStockRetryMs = GetTickCount() + kStockRetryIntervalMs;
+                OrcLogInfoThrottled(924, 5000u, "weapon body: retrying stock draw wt=%d model=%d",
+                    r.weaponType, r.modelId);
+            }
+            OrcReleaseWeaponBodyMaterialPins(r.pinnedMaterials);
+            RwObject* failed = r.rwObject;
+            r.rwObject = nullptr;
             r.usesReplacementMesh = false;
             r.drawFailed = false;
+            OrcDestroyRwObjectInstance(failed);
         }
         if (!r.rwObject) {
             TryCreateStockInstance(ped, r, r.secondary ? wantedWeapon->secondaryBone : wantedWeapon->primaryBone);
