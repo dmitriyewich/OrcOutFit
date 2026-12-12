@@ -44,6 +44,7 @@
 #include "overlay.h"
 #include "samp_bridge.h"
 #include "orc_types.h"
+#include "orc_first_run_weapon_body_poses.h"
 #include "orc_app.h"
 #include "orc_ini.h"
 #include "orc_ini_document.h"
@@ -995,15 +996,14 @@ static void AppendMainIniValues(std::vector<OrcIniValue>& values) {
     OrcAppendSkinModeIniValues(values);
 }
 
-/// Создаёт минимальный `OrcOutFit.ini` при первом запуске: без секций `[Weapon*]` (дефолты оружия в RAM из `SetupDefaults`).
+static void AppendFirstRunWeaponBodyPoses(std::string& text);
+
 static void SaveDefaultConfig() {
-    if (GetFileAttributesA(g_iniPath) != INVALID_FILE_ATTRIBUTES) return;
-    FILE* f = fopen(g_iniPath, "w");
-    if (!f) {
-        OrcLogError("SaveDefaultConfig: cannot create %s", g_iniPath);
+    if (GetFileAttributesA(g_iniPath) != INVALID_FILE_ATTRIBUTES)
         return;
-    }
-    fputs("; OrcOutFit configuration.\n"
+
+    std::string text =
+          "; OrcOutFit configuration.\n"
           "; Bone IDs (RpHAnim NODE IDs):\n"
           ";   1=Root 2=Pelvis 3=Spine1 4=Spine 5=Neck 6=Head\n"
           ";   21=R_Clavicle 22=R_UpperArm 23=R_Forearm 24=R_Hand 25=R_Finger\n"
@@ -1078,8 +1078,13 @@ static void SaveDefaultConfig() {
           "StandardSelected=-1\n"
           "RandomFromPools=0\n"
           "SkinRandomIncludeVanilla=0\n"
-          "RandomPickMode=random\n\n", f);
-    fclose(f);
+          "RandomPickMode=random\n\n";
+
+    AppendFirstRunWeaponBodyPoses(text);
+    if (!OrcCreateTextFileAtomic(g_iniPath, text) &&
+        GetFileAttributesA(g_iniPath) == INVALID_FILE_ATTRIBUTES) {
+        OrcLogError("SaveDefaultConfig: cannot create %s", g_iniPath);
+    }
 }
 
 static OrcMainIniSaveStatus s_mainIniSaveStatus = OrcMainIniSaveStatus::Idle;
@@ -1675,6 +1680,18 @@ static void AppendWeaponSectionTextPartial(std::string& out, const char* section
             held->scale);
     }
     out += "\n";
+}
+
+static void AppendFirstRunWeaponBodyPoses(std::string& text) {
+    for (const auto& pose : kOrcFirstRunWeaponBodyPoses) {
+        char section[32];
+        _snprintf_s(section, _TRUNCATE, "Weapon%d%s", static_cast<int>(pose.weaponType), pose.secondary ? "_2" : "");
+        const WeaponCfg cfg{
+            true, pose.boneId, pose.x, pose.y, pose.z,
+            pose.rxDeg * D2R, pose.ryDeg * D2R, pose.rzDeg * D2R, pose.scale
+        };
+        AppendWeaponSectionTextPartial(text, section, cfg, nullptr, true, false);
+    }
 }
 
 static void AppendWeaponBodyIniValues(std::vector<OrcIniValue>& values, const char* section, const WeaponCfg& cfg) {

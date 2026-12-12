@@ -133,20 +133,29 @@ static bool IniParseKey(const std::string& line, std::string& key) {
     return !key.empty();
 }
 
-bool OrcWriteTextFileAtomic(const char* path, const std::string& text) {
+static bool WriteTextFileAtomic(const char* path, const std::string& text, DWORD moveFlags) {
     if (!path || !path[0])
         return false;
 
-    IniEnsureDirectoryForFile(path);
+    char target[MAX_PATH];
+    char* filename = nullptr;
+    const DWORD length = GetFullPathNameA(path, MAX_PATH, target, &filename);
+    if (length == 0 || length >= MAX_PATH || !filename)
+        return false;
 
-    char tmp[MAX_PATH] = {};
-    if (_snprintf_s(tmp, _TRUNCATE, "%s.tmp.%lu.%lu",
-            path, (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount()) < 0)
+    IniEnsureDirectoryForFile(target);
+
+    // Keep the temporary file in the same directory with a short, unique name.
+    const std::string directory(target, static_cast<size_t>(filename - target));
+    char tmp[MAX_PATH];
+    if (!GetTempFileNameA(directory.c_str(), "orc", 0, tmp))
         return false;
 
     FILE* f = fopen(tmp, "wb");
-    if (!f)
+    if (!f) {
+        DeleteFileA(tmp);
         return false;
+    }
 
     bool ok = true;
     if (!text.empty()) {
@@ -159,11 +168,19 @@ bool OrcWriteTextFileAtomic(const char* path, const std::string& text) {
         return false;
     }
 
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExA(tmp, target, moveFlags)) {
         DeleteFileA(tmp);
         return false;
     }
     return true;
+}
+
+bool OrcWriteTextFileAtomic(const char* path, const std::string& text) {
+    return WriteTextFileAtomic(path, text, MOVEFILE_REPLACE_EXISTING);
+}
+
+bool OrcCreateTextFileAtomic(const char* path, const std::string& text) {
+    return WriteTextFileAtomic(path, text, 0);
 }
 
 bool OrcIniWriteValues(const char* path, const char* initialTextIfMissing, const std::vector<OrcIniValue>& values) {
