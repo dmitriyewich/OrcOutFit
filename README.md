@@ -55,13 +55,14 @@
 
 ## Сборка из исходников
 
-Нужны Visual Studio 18 с инструментами C++ x86 (`v145`) и CMake. Выполните из корня репозитория в PowerShell.
+Нужны Visual Studio 18 с инструментами C++ x86 (`v145`) и CMake. Клонируйте репозиторий через Git: архив **Download ZIP** не содержит исходников подмодулей. Выполните из корня репозитория в PowerShell.
 
 ```powershell
 git submodule update --init --recursive
 $msbuild = 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe'
 $env:PLUGIN_SDK_DIR = (Resolve-Path 'source/external/plugin-sdk').Path
-& $msbuild source/external/plugin-sdk/plugin_sa/Plugin_SA.vcxproj /t:Build /p:Configuration=Release /p:Platform=Win32
+& "$env:PLUGIN_SDK_DIR/tools/premake/premake5.exe" vs2022 "--file=$env:PLUGIN_SDK_DIR/tools/premake/premake5.lua"
+& $msbuild source/external/plugin-sdk/plugin_sa/Plugin_SA.vcxproj /t:Build /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v145
 & $msbuild OrcOutFit.sln /t:Build /p:Configuration=Release /p:Platform=x86
 ```
 

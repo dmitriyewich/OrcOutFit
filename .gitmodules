@@ -1,3 +1,21 @@
 [submodule "source/external/openal-soft"]
 	path = source/external/openal-soft
 	url = https://github.com/kcat/openal-soft.git
+[submodule "source/external/MinHook"]
+	path = source/external/MinHook
+	url = https://github.com/TsudaKageyu/minhook.git
+[submodule "source/external/dr_libs"]
+	path = source/external/dr_libs
+	url = https://github.com/mackron/dr_libs.git
+[submodule "source/external/imgui"]
+	path = source/external/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "source/external/plugin-sdk"]
+	path = source/external/plugin-sdk
+	url = https://github.com/DK22Pac/plugin-sdk.git
+[submodule "source/external/simpleini"]
+	path = source/external/simpleini
+	url = https://github.com/brofield/simpleini.git
+[submodule "source/external/stb_vorbis"]
+	path = source/external/stb_vorbis
+	url = https://github.com/nothings/stb.git
