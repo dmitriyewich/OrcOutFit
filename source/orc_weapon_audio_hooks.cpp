@@ -557,26 +557,38 @@ void OrcWeaponAudioStopPlayback() {
 }
 
 void OrcWeaponAudioOnGameProcess() {
-    if (!g_hooksInstallAttempted && IsCustomAudioEnabled()) {
+    const bool enabled = IsCustomAudioEnabled();
+    if (!g_hooksInstallAttempted && enabled) {
         g_gameThreadId = GetCurrentThreadId();
         InstallHooks();
     }
 
-    static bool wasActive = false;
-    const bool active = IsCustomAudioEnabled() && !IsPaused();
-    if (active && g_arizonaCore)
-        ProbeArizonaFire();
-    if (!active && !wasActive)
-        return;
-    if (!OrcWeaponAudioHasActiveContext()) {
-        wasActive = active;
-        return;
+    enum class PlaybackState { Disabled, Paused, DeviceUnavailable, Active };
+    static PlaybackState lastState = PlaybackState::Disabled;
+    PlaybackState state = PlaybackState::Disabled;
+    bool hasContext = false;
+    if (enabled) {
+        if (IsPaused()) {
+            state = PlaybackState::Paused;
+        } else {
+            if (g_arizonaCore)
+                ProbeArizonaFire();
+            hasContext = OrcWeaponAudioHasActiveContext();
+            state = !hasContext || OrcWeaponAudioEnsureAlContextCurrent() ? PlaybackState::Active : PlaybackState::DeviceUnavailable;
+        }
     }
-    const bool canProcess = active && OrcWeaponAudioEnsureAlContextCurrent();
-    if (!canProcess && wasActive)
-        OrcWeaponAudioStopPlayback();
-    wasActive = canProcess;
-    if (!canProcess)
+
+    if (state != lastState) {
+        if (state == PlaybackState::Disabled) {
+            OrcWeaponAudioStopPlayback();
+        } else if (state != PlaybackState::Active) {
+            OrcWeaponAudioStopEphemeralSources();
+            OrcWeaponAudioLoopsSuspend();
+            OrcWeaponAudioHooksClearShootThrottleState();
+        }
+        lastState = state;
+    }
+    if (state != PlaybackState::Active || !hasContext)
         return;
 
     OrcWeaponAudioPruneEphemeralSources();

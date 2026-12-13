@@ -68,9 +68,15 @@ if (-not (Test-Path -LiteralPath $cache)) {
         "-T$toolset"
     )
     & $cmake @cmakeArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "OpenAL CMake configuration failed (exit code $LASTEXITCODE)"
+    }
 }
 
 & $cmake --build $build --config $Configuration --target OpenAL -j
+if ($LASTEXITCODE -ne 0) {
+    throw "OpenAL build failed (exit code $LASTEXITCODE)"
+}
 
 if (-not (Test-Path -LiteralPath $lib)) {
     throw "OpenAL static lib not found: $lib"

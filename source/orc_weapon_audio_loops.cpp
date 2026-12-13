@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
 
 #include "Patch.h"
@@ -28,6 +29,7 @@ using namespace plugin;
 static constexpr uintptr_t kRequestSoundAddress = 0x4EFB10;
 static constexpr uintptr_t kCalculateVolumeAddress = 0x4EFA10;
 static constexpr uintptr_t kCalculateVolumeCall = 0x4F041A;
+static constexpr uint32_t kLoopStartRetryMs = 100;
 static constexpr std::array<uint8_t, 9> kRequestBody = {0x33, 0xF6, 0x0F, 0xBF, 0xC6, 0x6B, 0xC0, 0x74, 0x90};
 static constexpr std::array<uint8_t, 8> kCalculateVolumePrologue = {0x83, 0xEC, 0x10, 0x56, 0x8B, 0xF1, 0xF6, 0x46};
 
@@ -83,6 +85,7 @@ struct OrcManagedSound {
     ALuint buffer = 0;
     ALuint cuttingBuffer = 0;
     ALuint playingBuffer = 0;
+    std::optional<uint32_t> failedStartTime;
     float classPitch = 1.0f;
     OrcWeaponAudioPlayParams params{};
 };
@@ -181,6 +184,39 @@ static float OrcTimeScale() {
     return std::isfinite(scale) ? std::clamp(scale, 0.01f, 4.0f) : 1.0f;
 }
 
+static void OrcStartManagedLoop(OrcManagedSound& sound, ALuint buffer, float gain, uint32_t now) {
+    OrcWeaponAudioPlayParams params = sound.params;
+    params.gain = gain;
+    params.pitch = sound.classPitch * OrcTimeScale();
+    if (OrcWeaponAudioStartLoopSource(buffer, params, sound.ped, sound.source)) {
+        sound.playingBuffer = buffer;
+        sound.failedStartTime.reset();
+    } else {
+        sound.failedStartTime = now;
+    }
+}
+
+static void OrcUpdateManagedLoop(OrcManagedSound& sound, float gain, uint32_t now) {
+    const bool cutting = sound.cuttingBuffer && sound.ped->m_weaponAudio.m_nChainsawSoundState == 2;
+    const ALuint wantedBuffer = cutting ? sound.cuttingBuffer : sound.buffer;
+    if (sound.source && sound.playingBuffer == wantedBuffer) {
+        OrcWeaponAudioSyncLoopSourceWorldPos(sound.source, sound.ped, gain);
+        if (!sound.source)
+            sound.playingBuffer = 0;
+        return;
+    }
+    if (sound.source) {
+        OrcWeaponAudioStopLoopSource(sound.source);
+        sound.playingBuffer = 0;
+    }
+    if (!wantedBuffer) {
+        sound.failedStartTime.reset();
+        return;
+    }
+    if (!sound.failedStartTime || now - *sound.failedStartTime >= kLoopStartRetryMs)
+        OrcStartManagedLoop(sound, wantedBuffer, gain, now);
+}
+
 static bool OrcTryStartLoop(const OrcWeaponAudioStemContext& ctx, const char* suffix, ALuint& source) {
     const ALuint buffer = OrcWeaponAudioResolveFirstPlayableAudioBuffer(ctx, suffix);
     if (!buffer)
@@ -229,9 +265,8 @@ static CAESound* __fastcall OrcRequestSoundDetour(void* manager, void*, CAESound
             OrcWeaponInferSoundClassFromSuffix(event->suffix));
         managed.classPitch = managed.params.pitch / OrcTimeScale();
         if (buffer) {
-            if (OrcWeaponAudioStartLoopSource(buffer, managed.params, ped, managed.source))
-                managed.playingBuffer = buffer;
-            else if (!cuttingBuffer)
+            OrcStartManagedLoop(managed, buffer, managed.params.gain, CTimer::m_snTimeInMilliseconds);
+            if (!managed.source && !cuttingBuffer)
                 return original(manager, sound);
         }
     } else if (!OrcWeaponAudioTryPlaySuffix(ctx, event->suffix, OrcLoopGain(), OrcWeaponAudioSpatialForPed(ped))) {
@@ -317,17 +352,37 @@ void OrcWeaponAudioStopMinigunLoopForPed(CPed* ped) {
     g_minigunLoops.erase(it);
 }
 
-void OrcWeaponAudioLoopsStopAll() {
-    for (auto& entry : g_managedSounds)
-        OrcWeaponAudioStopLoopSource(entry.second.source);
-    g_managedSounds.clear();
+static void OrcStopMinigunLoops() {
     for (auto& entry : g_minigunLoops)
         OrcWeaponAudioStopLoopSource(entry.second.source);
     g_minigunLoops.clear();
 }
 
+void OrcWeaponAudioLoopsStopAll() {
+    for (auto& entry : g_managedSounds)
+        OrcWeaponAudioStopLoopSource(entry.second.source);
+    g_managedSounds.clear();
+    OrcStopMinigunLoops();
+}
+
+void OrcWeaponAudioLoopsSuspend() {
+    for (auto it = g_managedSounds.begin(); it != g_managedSounds.end();) {
+        OrcManagedSound& sound = it->second;
+        if (!sound.event->loop) {
+            it = g_managedSounds.erase(it);
+            continue;
+        }
+        OrcWeaponAudioStopLoopSource(sound.source);
+        sound.playingBuffer = 0;
+        sound.failedStartTime.reset();
+        ++it;
+    }
+    OrcStopMinigunLoops();
+}
+
 void OrcWeaponAudioLoopsOnGameProcess() {
     const float gain = OrcLoopGain();
+    const uint32_t now = CTimer::m_snTimeInMilliseconds;
     for (auto it = g_managedSounds.begin(); it != g_managedSounds.end();) {
         OrcManagedSound& sound = it->second;
         if (!OrcSoundStillAlive(*it->first, sound) ||
@@ -337,24 +392,11 @@ void OrcWeaponAudioLoopsOnGameProcess() {
             continue;
         }
 
-        if (sound.event->loop) {
-            const bool cutting = sound.cuttingBuffer && sound.ped->m_weaponAudio.m_nChainsawSoundState == 2;
-            const ALuint wantedBuffer = cutting ? sound.cuttingBuffer : sound.buffer;
-            if (wantedBuffer != sound.playingBuffer) {
-                OrcWeaponAudioStopLoopSource(sound.source);
-                OrcWeaponAudioPlayParams params = sound.params;
-                params.gain = gain;
-                params.pitch = sound.classPitch * OrcTimeScale();
-                OrcWeaponAudioStartLoopSource(wantedBuffer, params, sound.ped, sound.source);
-                sound.playingBuffer = wantedBuffer;
-            }
-            if (sound.source)
-                OrcWeaponAudioSyncLoopSourceWorldPos(sound.source, sound.ped, gain);
-        }
+        if (sound.event->loop)
+            OrcUpdateManagedLoop(sound, gain, now);
         ++it;
     }
 
-    const unsigned now = CTimer::m_snTimeInMilliseconds;
     for (auto it = g_minigunLoops.begin(); it != g_minigunLoops.end();) {
         CPed* ped = it->first;
         auto& loop = it->second;

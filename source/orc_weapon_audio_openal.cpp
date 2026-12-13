@@ -244,23 +244,25 @@ static void OrcWeaponAudioSyncListener() {
     }
 }
 
+static bool OrcWeaponAudioConfirmDeviceConnected() {
+    ALCint connected = ALC_FALSE;
+    alcGetIntegerv(g_alcDevice, ALC_CONNECTED, 1, &connected);
+    if (connected == ALC_FALSE && g_deviceConnected)
+        OrcLogError("weapon audio: OpenAL device disconnected");
+    g_deviceConnected = connected == ALC_TRUE;
+    return g_deviceConnected;
+}
+
 static bool OrcWeaponAudioCheckDevice() {
     const ULONGLONG now = GetTickCount64();
     if (now < g_nextDeviceCheck)
         return g_deviceConnected;
 
     g_nextDeviceCheck = now + 1000;
-    ALCint connected = ALC_FALSE;
-    alcGetIntegerv(g_alcDevice, ALC_CONNECTED, 1, &connected);
-    if (connected == ALC_FALSE) {
-        if (g_deviceConnected)
-            OrcLogError("weapon audio: OpenAL device disconnected");
-        g_deviceConnected = alcReopenDeviceSOFT(g_alcDevice, nullptr, nullptr) == ALC_TRUE;
-        if (g_deviceConnected)
-            OrcLogInfo("weapon audio: OpenAL device reopened");
-    } else {
-        g_deviceConnected = true;
-    }
+    // Reopen can succeed while resetting the new backend disconnects it again.
+    if (!OrcWeaponAudioConfirmDeviceConnected() && alcReopenDeviceSOFT(g_alcDevice, nullptr, nullptr) == ALC_TRUE &&
+        OrcWeaponAudioConfirmDeviceConnected())
+        OrcLogInfo("weapon audio: OpenAL device reopened");
     return g_deviceConnected;
 }
 
@@ -269,10 +271,10 @@ bool OrcWeaponAudioHasActiveContext() {
 }
 
 bool OrcWeaponAudioEnsureAlContextCurrent() {
-    if (!OrcWeaponAudioMakeContextCurrent())
+    if (!OrcWeaponAudioMakeContextCurrent() || !OrcWeaponAudioCheckDevice())
         return false;
     OrcWeaponAudioSyncListener();
-    return OrcWeaponAudioCheckDevice();
+    return true;
 }
 
 bool OrcWeaponAudioOpenAlInit() {
@@ -335,9 +337,11 @@ static bool OrcWeaponAudioStartSource(ALuint buffer, const OrcWeaponAudioPlayPar
         alSourcePlay(src);
         err = alGetError();
     }
-    if (err != AL_NO_ERROR) {
+    // alSourcePlay can silently stop the source if the device disconnected after the periodic check.
+    if (err != AL_NO_ERROR || !OrcWeaponAudioConfirmDeviceConnected()) {
         alDeleteSources(1, &src);
-        OrcLogInfoThrottled(412, 2000, "weapon audio: source setup/play err=0x%X", static_cast<unsigned>(err));
+        if (err != AL_NO_ERROR)
+            OrcLogInfoThrottled(412, 2000, "weapon audio: source setup/play err=0x%X", static_cast<unsigned>(err));
         return false;
     }
 
@@ -467,7 +471,7 @@ void OrcWeaponAudioPruneEphemeralSources() {
             if (now - slot.dueTime >= 0x80000000u)
                 return false;
             CPed* ped = OrcSafeGetPed(slot.pendingPedRef);
-            if (!ped || (slot.world && OrcWeaponAudioIsBeyondMaxDistance(ped, slot.maxDist))) {
+            if (!g_deviceConnected || !ped || (slot.world && OrcWeaponAudioIsBeyondMaxDistance(ped, slot.maxDist))) {
                 alDeleteSources(1, &slot.source);
                 return true;
             }
@@ -480,9 +484,10 @@ void OrcWeaponAudioPruneEphemeralSources() {
             alSourcePlay(slot.source);
             slot.pendingPedRef = 0;
             const ALenum error = alGetError();
-            if (error == AL_NO_ERROR)
+            if (error == AL_NO_ERROR && OrcWeaponAudioConfirmDeviceConnected())
                 return false;
-            OrcLogInfoThrottled(413, 2000, "weapon audio: delayed source play err=0x%X", static_cast<unsigned>(error));
+            if (error != AL_NO_ERROR)
+                OrcLogInfoThrottled(413, 2000, "weapon audio: delayed source play err=0x%X", static_cast<unsigned>(error));
             alDeleteSources(1, &slot.source);
             return true;
         }
