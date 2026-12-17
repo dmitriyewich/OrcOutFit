@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <d3d9.h>
+#include <tlhelp32.h>
 
 #include <atomic>
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include "overlay.h"
 
 #include "orc_app.h"
+#include "orc_cursor_patches.h"
 #include "orc_log.h"
 #include "samp_bridge.h"
 #include "external/MinHook/include/MinHook.h"
@@ -23,6 +25,7 @@
 
 #include "game_sa/CPad.h"
 #include "game_sa/rw/skeleton.h"
+#include "game_sa/rw/rwcore.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -44,10 +47,6 @@ constexpr float kUiAutoScaleMax = 1.35f;
 constexpr float kUiReferenceWidth = 1366.0f;
 constexpr float kUiReferenceHeight = 768.0f;
 constexpr uintptr_t kGtaWindowHandleAddress = 0x00C8CF88u;
-constexpr uintptr_t kCursorKeyboardCallAddr = 0x541DF5u;
-constexpr uintptr_t kCursorMouseStateCallAddr = 0x53F417u;
-constexpr uintptr_t kCursorMouseStateBranchAddr = 0x53F41Fu;
-constexpr uintptr_t kCursorSetPosEntryAddr = 0x6194A0u;
 // Outside GTA's named CPad disable flags. GTA gates controls on the entire field.
 constexpr unsigned short kOverlayControlBlock = 0x8000u;
 
@@ -64,10 +63,11 @@ bool    g_imguiInited    = false;
 bool    g_menuOpen       = false;
 bool    g_renderFaulted  = false;
 bool    g_deviceObjectsLost = false;
-bool    g_cursorPatched  = false;
+bool    g_spPatchActive = false;
 bool    g_lastWantCursor = false;
+bool    g_lastWantGameLock = false;
+bool    g_keepLockForExternalMenu = false;
 bool    g_controlsBlocked = false;
-bool    g_sampInputActive = false;
 int     g_pressedToggleVk = 0;
 HWND    g_hwnd           = nullptr;
 WNDPROC g_origProc       = nullptr;
@@ -92,13 +92,83 @@ EndSceneFn g_originalEndScene = nullptr;
 PresentFn  g_originalPresent  = nullptr;
 ResetFn    g_originalReset    = nullptr;
 
-struct CursorPatchSnapshot {
-    BYTE keyboardCall[5] = {};
-    BYTE mouseStateCall[5] = {};
-    BYTE mouseStateBranch[4] = {};
-    BYTE setPosEntry = 0;
-    bool valid = false;
-} g_cursorPatchSnapshot;
+OrcCursorPatches g_spPatches;
+std::uint64_t g_nextPatchReleaseMs = 0;
+std::array<const volatile BYTE*, 2> g_externalMenuFlags{};
+IDirect3DDevice9* g_lastRwDevice = nullptr;
+IDirect3DDevice9* g_lastDetourDevice = nullptr;
+
+struct ExternalMenuBuild {
+    DWORD timeStamp;
+    DWORD imageSize;
+    DWORD entryPoint;
+    DWORD menuRead;
+    DWORD menuFlag;
+};
+constexpr ExternalMenuBuild kExternalMenuBuilds[] = {
+    {0x6B22D82D, 0x6CE000, 0x1135C0, 0xC00E6, 0x5175EC}, // 1.1
+    {0x6B234123, 0x6D5000, 0x117290, 0xC37D6, 0x51E65C}, // 1.2
+};
+
+const volatile BYTE* FindExternalMenuFlag(const MODULEENTRY32W& module) {
+    for (const auto& build : kExternalMenuBuilds) {
+        if (module.modBaseSize != build.imageSize)
+            continue;
+        __try {
+            const auto* base = module.modBaseAddr;
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+                || static_cast<DWORD>(dos->e_lfanew) > build.imageSize - sizeof(IMAGE_NT_HEADERS32))
+                return nullptr;
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC
+                || nt->FileHeader.TimeDateStamp != build.timeStamp
+                || nt->OptionalHeader.AddressOfEntryPoint != build.entryPoint)
+                return nullptr;
+
+            // Inlined atomic read in SetMenuOpen. Verify the relocated operand.
+            const BYTE* read = base + build.menuRead;
+            std::uint32_t target = 0;
+            std::memcpy(&target, read + 1, sizeof(target));
+            const BYTE* flag = base + build.menuFlag;
+            if (*read == 0xA0 && target == reinterpret_cast<std::uintptr_t>(flag))
+                return flag;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+void BindExternalMenuFlags() {
+    HANDLE modules = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (modules == INVALID_HANDLE_VALUE)
+        return;
+    MODULEENTRY32W module{};
+    module.dwSize = sizeof(module);
+    std::size_t count = 0;
+    for (BOOL found = Module32FirstW(modules, &module); found && count < g_externalMenuFlags.size();
+         found = Module32NextW(modules, &module)) {
+        if (const auto* flag = FindExternalMenuFlag(module)) {
+            g_externalMenuFlags[count++] = flag;
+            OrcLogInfo("overlay: external menu state bound");
+        }
+    }
+    CloseHandle(modules);
+}
+
+bool IsExternalMenuOpen() {
+    for (const auto* flag : g_externalMenuFlags) {
+        __try {
+            if (flag && *flag == 1)
+                return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return false;
+}
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 void ClearUiInput();
@@ -186,7 +256,8 @@ bool WantsUiCursorNow() {
 
 bool SampOwnsInput() {
     return samp_bridge::IsSampBuildKnown()
-        && (samp_bridge::IsSampChatOpen() || samp_bridge::IsSampDialogActive());
+        && (samp_bridge::IsSampChatOpen() || samp_bridge::IsSampDialogActive()
+            || samp_bridge::IsSampScoreboardActive());
 }
 
 // The game retains input during RMB camera preview and while SA:MP owns chat or dialog input.
@@ -199,6 +270,8 @@ public:
         bool sampBuildKnown = false;
         bool chatOpen = false;
         bool dialogOpen = false;
+        bool scoreboardOpen = false;
+        bool externalMenuOpen = false;
         HWND gameWindow = nullptr;
         HWND foregroundWindow = nullptr;
     };
@@ -207,7 +280,8 @@ public:
         const std::uint64_t now = GetTickCount64();
         // ПКМ прячет курсор собственного меню (peek-камера); chat/dialog держат курсор независимо от ПКМ.
         const bool menuWantsCursor = in.menuOpen && !in.rmbHeld;
-        const bool shouldHoldUi = in.appHasFocus && menuWantsCursor && !in.chatOpen && !in.dialogOpen;
+        const bool shouldHoldUi = in.appHasFocus && menuWantsCursor && !in.chatOpen
+            && !in.dialogOpen && !in.scoreboardOpen && !in.externalMenuOpen;
         TraceState(in, menuWantsCursor, shouldHoldUi, now);
         if (lastUiHold_ && !shouldHoldUi)
             ReleaseHold("overlay: ReleaseCapture (UI-hold завершён)");
@@ -236,6 +310,8 @@ private:
             || in.appHasFocus != traceFocus_
             || in.chatOpen != traceChat_
             || in.dialogOpen != traceDialog_
+            || in.scoreboardOpen != traceScoreboard_
+            || in.externalMenuOpen != traceExternalMenu_
             || shouldHoldUi != traceHold_;
         const bool changedRmbOnly = !changedCore && (in.rmbHeld != traceRmb_);
         const bool allowRmbTrace = changedRmbOnly && (now - lastTraceMs_ >= kRmbTraceIntervalMs);
@@ -247,17 +323,21 @@ private:
         traceFocus_ = in.appHasFocus;
         traceChat_ = in.chatOpen;
         traceDialog_ = in.dialogOpen;
+        traceScoreboard_ = in.scoreboardOpen;
+        traceExternalMenu_ = in.externalMenuOpen;
         traceRmb_ = in.rmbHeld;
         traceHold_ = shouldHoldUi;
         lastTraceMs_ = now;
 
         OrcLogInfo(
-            "overlay: cursor menu=%d focus=%d rmb=%d chat=%d dialog=%d menuWants=%d hold=%d samp=%d gameHw=%p fgHw=%p",
+            "overlay: cursor menu=%d focus=%d rmb=%d chat=%d dialog=%d scoreboard=%d externalMenu=%d menuWants=%d hold=%d samp=%d gameHw=%p fgHw=%p",
             in.menuOpen ? 1 : 0,
             in.appHasFocus ? 1 : 0,
             in.rmbHeld ? 1 : 0,
             in.chatOpen ? 1 : 0,
             in.dialogOpen ? 1 : 0,
+            in.scoreboardOpen ? 1 : 0,
+            in.externalMenuOpen ? 1 : 0,
             menuWantsCursor ? 1 : 0,
             shouldHoldUi ? 1 : 0,
             in.sampBuildKnown ? 1 : 0,
@@ -273,26 +353,14 @@ private:
     bool traceFocus_ = false;
     bool traceChat_ = false;
     bool traceDialog_ = false;
+    bool traceScoreboard_ = false;
+    bool traceExternalMenu_ = false;
     bool traceRmb_ = false;
     bool traceHold_ = false;
     std::uint64_t lastTraceMs_ = 0;
 };
 
 OverlayCursorController g_cursorController;
-
-void WriteBytes(uintptr_t addr, const void* src, size_t n) {
-    DWORD oldProt = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(addr), n, PAGE_EXECUTE_READWRITE, &oldProt))
-        return;
-    std::memcpy(reinterpret_cast<void*>(addr), src, n);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(addr), n);
-    DWORD tmp = 0;
-    VirtualProtect(reinterpret_cast<void*>(addr), n, oldProt, &tmp);
-}
-
-void WriteByte(uintptr_t addr, BYTE value) {
-    WriteBytes(addr, &value, 1);
-}
 
 struct FontCandidate {
     const char* registryName;
@@ -644,67 +712,59 @@ void ApplyOrcOutfitStyle(const ImVec2& displaySize) {
     g_styleFontSize = fontSize;
 }
 
-void CaptureCursorPatchSnapshot() {
-    if (g_cursorPatchSnapshot.valid)
-        return;
-
-    __try {
-        std::memcpy(
-            g_cursorPatchSnapshot.keyboardCall,
-            reinterpret_cast<const void*>(kCursorKeyboardCallAddr),
-            sizeof(g_cursorPatchSnapshot.keyboardCall));
-        std::memcpy(
-            g_cursorPatchSnapshot.mouseStateCall,
-            reinterpret_cast<const void*>(kCursorMouseStateCallAddr),
-            sizeof(g_cursorPatchSnapshot.mouseStateCall));
-        std::memcpy(
-            g_cursorPatchSnapshot.mouseStateBranch,
-            reinterpret_cast<const void*>(kCursorMouseStateBranchAddr),
-            sizeof(g_cursorPatchSnapshot.mouseStateBranch));
-        g_cursorPatchSnapshot.setPosEntry = *reinterpret_cast<const BYTE*>(kCursorSetPosEntryAddr);
-        g_cursorPatchSnapshot.valid = true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        static bool s_logged = false;
-        if (!s_logged) {
-            OrcLogError("overlay: failed to snapshot GTA cursor patch bytes ex=0x%08X", GetExceptionCode());
-            s_logged = true;
-        }
-    }
+bool ReadCursorBytes(std::uintptr_t address, OrcCursorPatches::Bytes& bytes, std::size_t size) {
+    SIZE_T read = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), bytes.data(), size, &read)
+        && read == size;
 }
 
-void PatchCursor(bool show) {
-    if (show == g_cursorPatched)
-        return;
+std::size_t ReplaceCursorBytes(std::uintptr_t address, const OrcCursorPatches::Bytes& expected,
+    const OrcCursorPatches::Bytes& replacement, std::size_t size) {
+    void* target = reinterpret_cast<void*>(address);
+    DWORD protection = 0;
+    if (!VirtualProtect(target, size, PAGE_EXECUTE_READWRITE, &protection))
+        return 0;
 
-    if (show) {
-        CaptureCursorPatchSnapshot();
-        static const BYTE nop5[5] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
-        static const BYTE patch4[4] = { 0x33, 0xC0, 0x0F, 0x84 };
-        WriteBytes(kCursorKeyboardCallAddr, nop5, sizeof(nop5));
-        WriteBytes(kCursorMouseStateCallAddr, nop5, sizeof(nop5));
-        WriteBytes(kCursorMouseStateBranchAddr, patch4, sizeof(patch4));
-        WriteByte(kCursorSetPosEntryAddr, 0xC3);
-    } else {
-        static const BYTE o1[5] = { 0xE8, 0x46, 0xF3, 0xFE, 0xFF };
-        static const BYTE o2[5] = { 0xE8, 0xB4, 0x7A, 0x20, 0x00 };
-        static const BYTE o3[4] = { 0x85, 0xC0, 0x0F, 0x8C };
-        WriteBytes(
-            kCursorKeyboardCallAddr,
-            g_cursorPatchSnapshot.valid ? g_cursorPatchSnapshot.keyboardCall : o1,
-            sizeof(o1));
-        WriteBytes(
-            kCursorMouseStateCallAddr,
-            g_cursorPatchSnapshot.valid ? g_cursorPatchSnapshot.mouseStateCall : o2,
-            sizeof(o2));
-        WriteBytes(
-            kCursorMouseStateBranchAddr,
-            g_cursorPatchSnapshot.valid ? g_cursorPatchSnapshot.mouseStateBranch : o3,
-            sizeof(o3));
-        WriteByte(kCursorSetPosEntryAddr, g_cursorPatchSnapshot.valid ? g_cursorPatchSnapshot.setPosEntry : 0xE9);
+    SIZE_T written = 0;
+    OrcCursorPatches::Bytes current{};
+    if (ReadCursorBytes(address, current, size) && current == expected) {
+        WriteProcessMemory(GetCurrentProcess(), target, replacement.data(), size, &written);
+        if (written)
+            FlushInstructionCache(GetCurrentProcess(), target, written);
     }
+    DWORD unused = 0;
+    if (!VirtualProtect(target, size, protection, &unused))
+        OrcLogError("overlay: cursor patch protection restore failed at %p", target);
+    return written;
+}
 
-    g_cursorPatched = show;
+bool IsRedirectedMouseCall(std::uintptr_t address, const OrcCursorPatches::Bytes& bytes) {
+    if (bytes[0] != 0xE8)
+        return false;
+    std::int32_t displacement = 0;
+    std::memcpy(&displacement, bytes.data() + 1, sizeof(displacement));
+    const auto target = reinterpret_cast<const void*>(address + bytes.size() + displacement);
+    MEMORY_BASIC_INFORMATION memory{};
+    if (!VirtualQuery(target, &memory, sizeof(memory)) || memory.State != MEM_COMMIT)
+        return false;
+    constexpr DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (memory.Protect & executable) && !(memory.Protect & PAGE_GUARD);
+}
+
+void RestoreSpCursorPatches() {
+    if (!g_spPatches.HasWrites())
+        return;
+    const auto now = GetTickCount64();
+    if (now < g_nextPatchReleaseMs)
+        return;
+    const auto result = g_spPatches.Release(ReadCursorBytes, ReplaceCursorBytes);
+    if (result.changedByOther)
+        OrcLogInfo("overlay: SP cursor release preserved bytes changed by another writer");
+    if (!result.pending)
+        OrcLogInfo("overlay: SP cursor patches released");
+    else if (!g_nextPatchReleaseMs)
+        OrcLogError("overlay: SP cursor rollback incomplete; retrying remaining owned writes");
+    g_nextPatchReleaseMs = result.pending ? now + 250 : 0;
 }
 
 void ResetPadMouseState() {
@@ -729,31 +789,73 @@ void SetPlayerControlsBlocked(bool blocked) {
     }
 }
 
-void ApplyCursorState(IDirect3DDevice9* device, bool wantCursor) {
+void ApplyCursorState(bool wantCursor, bool wantGameLock) {
     const bool sampCursorApi = samp_bridge::IsSampBuildKnown();
-    ImGuiIO* io = ImGui::GetCurrentContext() ? &ImGui::GetIO() : nullptr;
-    const bool cursorStateChanged = wantCursor != g_lastWantCursor;
+    const bool lockChanged = wantGameLock != g_lastWantGameLock;
 
+    if (!wantGameLock || sampCursorApi || !g_spPatchActive) {
+        g_spPatchActive = false;
+        RestoreSpCursorPatches();
+    }
     if (sampCursorApi) {
-        if (g_cursorPatched)
-            PatchCursor(false);
-        if (cursorStateChanged && g_sampInputActive)
-            samp_bridge::RelinquishSampOverlayCursor();
-        else if (wantCursor || cursorStateChanged)
-            samp_bridge::SyncSampOverlayCursor(wantCursor);
-    } else if (cursorStateChanged) {
-        PatchCursor(wantCursor);
-        if (device)
-            device->ShowCursor(wantCursor ? TRUE : FALSE);
+        if (wantGameLock || lockChanged)
+            samp_bridge::SyncSampOverlayCursor(wantGameLock);
+    } else if (lockChanged) {
+        if (wantGameLock) {
+            const auto result = g_spPatches.Acquire(ReadCursorBytes, ReplaceCursorBytes, IsRedirectedMouseCall);
+            g_spPatchActive = result == OrcCursorPatches::AcquireResult::Acquired;
+            if (g_spPatchActive)
+                OrcLogInfo("overlay: SP cursor patches acquired");
+            else if (result == OrcCursorPatches::AcquireResult::Unavailable)
+                OrcLogInfo("overlay: SP cursor patch acquisition skipped; input code is already modified");
+            else {
+                OrcLogError("overlay: SP cursor patch write failed; rolling back successful writes");
+                RestoreSpCursorPatches();
+            }
+        }
+        if (g_imguiDevice)
+            g_imguiDevice->ShowCursor(wantGameLock ? TRUE : FALSE);
     }
 
-    if (io)
-        io->MouseDrawCursor = wantCursor && !sampCursorApi;
+    if (ImGui::GetCurrentContext())
+        ImGui::GetIO().MouseDrawCursor = wantCursor && !sampCursorApi;
 
-    if (wantCursor || cursorStateChanged)
+    if (wantGameLock || lockChanged)
         ResetPadMouseState();
-    SetPlayerControlsBlocked(wantCursor);
+    SetPlayerControlsBlocked(wantGameLock);
     g_lastWantCursor = wantCursor;
+    g_lastWantGameLock = wantGameLock;
+}
+
+void UpdateCursorState() {
+    OverlayCursorController::Inputs in{};
+    in.menuOpen = g_menuOpen;
+    in.gameWindow = g_hwnd;
+    in.foregroundWindow = GetForegroundWindow();
+    in.appHasFocus = g_hwnd && in.foregroundWindow
+        && (in.foregroundWindow == g_hwnd || IsChild(g_hwnd, in.foregroundWindow));
+    in.rmbHeld = !WantsUiCursorNow();
+    in.externalMenuOpen = IsExternalMenuOpen();
+    in.sampBuildKnown = samp_bridge::IsSampBuildKnown();
+    if (in.sampBuildKnown) {
+        in.chatOpen = samp_bridge::IsSampChatOpen();
+        in.dialogOpen = samp_bridge::IsSampDialogActive();
+        in.scoreboardOpen = samp_bridge::IsSampScoreboardActive();
+    }
+
+    const bool wantCursor = g_cursorController.Compute(in);
+    if (!wantCursor && g_lastWantCursor)
+        ClearUiInput();
+
+    // An external menu can reuse our existing lock. Keep it until that menu closes.
+    if (!in.externalMenuOpen)
+        g_keepLockForExternalMenu = false;
+    else if (g_lastWantGameLock && (in.sampBuildKnown || g_spPatchActive))
+        g_keepLockForExternalMenu = true;
+
+    const bool externalNeedsLock = in.appHasFocus && g_keepLockForExternalMenu
+        && !in.chatOpen && !in.dialogOpen && !in.scoreboardOpen;
+    ApplyCursorState(wantCursor, wantCursor || externalNeedsLock);
 }
 
 bool TryGetModuleForAddress(const void* address, HMODULE* outModule, wchar_t* outPath, DWORD outPathCapacity) {
@@ -806,6 +908,36 @@ void TraceModuleForAddress(const char* label, const void* address) {
         return;
     }
     OrcLogInfo("overlay: d3d target %s=%p module=<unknown>", label, address);
+}
+
+void TraceD3DDeviceSlots(const char* source, IDirect3DDevice9* device) {
+    OrcLogInfo("overlay: D3D %s device=%p", source, device);
+    if (!device)
+        return;
+    __try {
+        void** table = *reinterpret_cast<void***>(device);
+        TraceModuleForAddress("Reset", table[16]);
+        TraceModuleForAddress("Present", table[17]);
+        TraceModuleForAddress("EndScene", table[42]);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        OrcLogError("overlay: D3D %s device vtable read failed ex=0x%08X", source, GetExceptionCode());
+    }
+}
+
+void TraceD3DDevices(const char* event, IDirect3DDevice9* detourDevice = nullptr, bool reset = false) {
+    if (g_orcLogLevel != OrcLogLevel::Info)
+        return;
+    auto* rwDevice = static_cast<IDirect3DDevice9*>(RwD3D9GetCurrentD3DDevice());
+    if (!reset && rwDevice == g_lastRwDevice && (!detourDevice || detourDevice == g_lastDetourDevice))
+        return;
+    g_lastRwDevice = rwDevice;
+    if (detourDevice)
+        g_lastDetourDevice = detourDevice;
+    OrcLogInfo("overlay: D3D %s rw=%p detour=%p imgui=%p", event, rwDevice, g_lastDetourDevice, g_imguiDevice);
+    TraceD3DDeviceSlots("RenderWare", rwDevice);
+    if (detourDevice && detourDevice != rwDevice)
+        TraceD3DDeviceSlots("detour", detourDevice);
 }
 
 HWND ReadGtaWindowHandle() {
@@ -1186,6 +1318,7 @@ bool InitializeImGuiIfNeeded(IDirect3DDevice9* device) {
         return false;
     }
 
+    BindExternalMenuFlags();
     g_imguiDevice = device;
     g_imguiInited = true;
     OrcLogInfo("overlay: ImGui initialized hwnd=%p", g_hwnd);
@@ -1206,27 +1339,7 @@ void RenderImGuiFrame(IDirect3DDevice9* device) {
         OrcLogInfo("overlay: ImGui device objects restored");
     }
 
-    HWND fg = GetForegroundWindow();
-    const bool appHasFocus = g_hwnd && fg && IsWindow(g_hwnd) && (fg == g_hwnd || IsChild(g_hwnd, fg) != FALSE);
-    const bool sampBuildKnown = samp_bridge::IsSampBuildKnown();
-
-    OverlayCursorController::Inputs cursorInputs{};
-    cursorInputs.menuOpen = g_menuOpen;
-    cursorInputs.appHasFocus = appHasFocus;
-    cursorInputs.rmbHeld = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-    cursorInputs.sampBuildKnown = sampBuildKnown;
-    cursorInputs.gameWindow = g_hwnd;
-    cursorInputs.foregroundWindow = fg;
-    if (sampBuildKnown) {
-        cursorInputs.chatOpen = samp_bridge::IsSampChatOpen();
-        cursorInputs.dialogOpen = samp_bridge::IsSampDialogActive();
-    }
-    const bool sampInputActive = cursorInputs.chatOpen || cursorInputs.dialogOpen;
-    if (sampInputActive && !g_sampInputActive)
-        ClearUiInput();
-    g_sampInputActive = sampInputActive;
-    const bool wantCursor = g_cursorController.Compute(cursorInputs);
-    ApplyCursorState(device, wantCursor);
+    const bool wantCursor = g_lastWantCursor && !IsExternalMenuOpen();
 
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -1325,18 +1438,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
                 return TRUE;
         }
         if (g_hotkeyEnabled && !g_renderFaulted && message == WM_KEYDOWN && static_cast<int>(wparam) == g_toggleVk
-            && (HIWORD(lparam) & KF_REPEAT) == 0 && (!g_menuOpen || !io.WantTextInput) && !SampOwnsInput()) {
+            && (HIWORD(lparam) & KF_REPEAT) == 0 && (!g_menuOpen || !io.WantTextInput || IsExternalMenuOpen()) && !SampOwnsInput()) {
             g_pressedToggleVk = g_toggleVk;
             Toggle();
             return TRUE;
         }
 
-        if (message == WM_KILLFOCUS) {
+        if (message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && !wparam)) {
             g_pressedToggleVk = 0;
-            if (g_menuOpen) {
+            if (g_menuOpen || g_lastWantGameLock) {
                 ClearUiInput();
-                g_sampInputActive = SampOwnsInput();
-                ApplyCursorState(g_imguiDevice, false);
+                if (g_lastWantGameLock && IsExternalMenuOpen())
+                    g_keepLockForExternalMenu = true;
+                ApplyCursorState(false, false);
                 g_cursorController.Shutdown();
             }
         }
@@ -1346,11 +1460,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
             const bool key = IsKeyMsg(message);
             if (!mouse && !key) {
                 ImGui_ImplWin32_WndProcHandler(hwnd, message, wparam, lparam);
-            } else if (g_menuOpen && !SampOwnsInput()) {
+            } else if (g_menuOpen && !SampOwnsInput() && !IsExternalMenuOpen()) {
+                const bool tab = wparam == VK_TAB
+                    && (message == WM_KEYDOWN || message == WM_KEYUP || message == WM_CHAR);
+                const bool chat = message == WM_CHAR && (wparam == 't' || wparam == 'T' || wparam == '`');
+                if ((tab || chat) && samp_bridge::IsSampBuildKnown() && !io.WantTextInput)
+                    return CallWindowProcA(g_origProc, hwnd, message, wparam, lparam);
                 if (mouse && IsRightMouseButtonMsg(message)) {
                     if (message != WM_RBUTTONUP) {
                         ClearUiInput();
-                        ApplyCursorState(g_imguiDevice, false);
+                        ApplyCursorState(false, false);
                         g_cursorController.Shutdown();
                     }
                 } else if (key || WantsUiCursorNow()) {
@@ -1370,6 +1489,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
 HRESULT __stdcall EndSceneDetour(IDirect3DDevice9* device) {
     if (!g_shutdownRequested.load() && !g_originalPresent
         && (!g_imguiInited || g_menuOpen) && IsPrimaryRenderTarget(device)) {
+        TraceD3DDevices("EndScene", device);
         SafeRenderImGuiFrame(device);
     }
     return g_originalEndScene ? g_originalEndScene(device) : D3D_OK;
@@ -1381,14 +1501,26 @@ HRESULT __stdcall PresentDetour(
     const RECT* destRect,
     HWND overrideWindow,
     const RGNDATA* dirtyRegion) {
-    if (!g_shutdownRequested.load() && (!g_imguiInited || g_menuOpen) && IsPrimaryRenderTarget(device))
+    if (!g_shutdownRequested.load() && (!g_imguiInited || g_menuOpen) && IsPrimaryRenderTarget(device)) {
+        TraceD3DDevices("Present", device);
         SafeRenderImGuiFrame(device);
+    }
     return g_originalPresent ? g_originalPresent(device, sourceRect, destRect, overrideWindow, dirtyRegion) : D3D_OK;
+}
+
+void InvalidateDeviceObjects(IDirect3DDevice9* resetDevice) {
+    if (!g_imguiInited || g_deviceObjectsLost)
+        return;
+    ImGui_ImplDX9_InvalidateDeviceObjects();
+    g_deviceObjectsLost = true;
+    samp_bridge::RefreshSampOverlayCursorAfterReset();
+    TraceD3DDevices("Reset", resetDevice, true);
+    OrcLogInfo("overlay: ImGui device objects invalidated");
 }
 
 HRESULT __stdcall ResetDetour(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
     if (device == g_imguiDevice)
-        OnResetBefore();
+        InvalidateDeviceObjects(device);
     return g_originalReset ? g_originalReset(device, params) : D3DERR_INVALIDCALL;
 }
 
@@ -1408,16 +1540,14 @@ void Init() {
 }
 
 void DrawFrame() {
-    // Overlay rendering is now driven by D3D9 Present/EndScene hooks. This
-    // function is kept for the existing drawingEvent call site.
+    if (g_hooksInstalled.load())
+        TraceD3DDevices("drawing");
+    if (g_imguiInited && (g_menuOpen || g_lastWantGameLock || g_keepLockForExternalMenu || g_spPatches.HasWrites()))
+        UpdateCursorState();
 }
 
 void OnResetBefore() {
-    if (!g_imguiInited || g_deviceObjectsLost)
-        return;
-    ImGui_ImplDX9_InvalidateDeviceObjects();
-    g_deviceObjectsLost = true;
-    OrcLogInfo("overlay: ImGui device objects invalidated");
+    InvalidateDeviceObjects(nullptr);
 }
 
 void OnResetAfter() {
@@ -1436,6 +1566,11 @@ void Shutdown() {
     }
 
     SetOpen(false);
+    g_keepLockForExternalMenu = false;
+    ApplyCursorState(false, false);
+    g_nextPatchReleaseMs = 0;
+    RestoreSpCursorPatches();
+    g_cursorController.Shutdown();
     g_pressedToggleVk = 0;
     CleanupImGui();
 
@@ -1460,7 +1595,9 @@ void Shutdown() {
     g_resetTarget = nullptr;
     g_hooksInstalled.store(false);
     g_attachStarted.store(false);
-    g_cursorPatchSnapshot.valid = false;
+    g_externalMenuFlags.fill(nullptr);
+    g_lastRwDevice = nullptr;
+    g_lastDetourDevice = nullptr;
 }
 
 bool IsOpen() { return g_menuOpen; }
@@ -1473,8 +1610,8 @@ void SetOpen(bool open) {
         return;
     OrcClearUiLivePreview();
     ClearUiInput();
-    g_sampInputActive = SampOwnsInput();
-    ApplyCursorState(g_imguiDevice, false);
+    if (g_imguiInited)
+        UpdateCursorState();
     g_cursorController.Shutdown();
 }
 

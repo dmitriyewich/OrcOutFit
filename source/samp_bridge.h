@@ -20,12 +20,12 @@ bool IsLocalPlayerGtaPed(const void* gtaPed);
 
 // SA:MP CGame::SetCursorMode — как в MyAsiMod: UI → mode 2 (lock cam+control)+true, иначе 0+false.
 void SyncSampOverlayCursor(bool wantUiCursor);
-// A native SA:MP chat or dialog has taken ownership of the cursor.
-void RelinquishSampOverlayCursor();
+void RefreshSampOverlayCursorAfterReset();
 
 // SA:MP UI state (только для известных сборок). Для неизвестных сборок / одиночки → false.
 bool IsSampChatOpen();
 bool IsSampDialogActive();
+bool IsSampScoreboardActive();
 
 // Disable hooks and release MinHook state (safe to call multiple times).
 void Shutdown();

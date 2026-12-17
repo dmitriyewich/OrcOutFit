@@ -45,6 +45,7 @@ struct SampVersionInfo {
     std::uint32_t setCursorModeOffset;
     std::uint32_t chatInputOffset;  // module-rel global -> CChat input struct (CInput_Opened at +0x14E0)
     std::uint32_t dialogInfoOffset; // module-rel global -> CDialog (active flag at +0x28)
+    std::uint32_t scoreboardOffset; // module-rel global -> CScoreboard (active flag at +0)
 };
 
 // chat/dialog offsets перенесены из MyAsiMod (порядок версий совпадает: R1,R2,R3,R3-1,R4,R4-2,R5-1,DL-R1).
@@ -52,14 +53,14 @@ constexpr std::uint32_t kChatInputOpenedOffset = 0x000014E0;
 constexpr std::uint32_t kDialogActiveOffset = 0x00000028;
 
 constexpr std::array<SampVersionInfo, 8> kSampVersions{{
-    {0x31DF13, SampVersion::R1,    "R1",    0x00065C60, 0x00001160, 0x00013CE0, 0x00000004, 0x00010420, 0x0021A10C, 0x0009BD30, 0x0021A0E8, 0x0021A0B8},
-    {0x3195DD, SampVersion::R2,    "R2",    0x00065D30, 0x00001170, 0x00013DA0, 0x00000000, 0x000104C0, 0x0021A114, 0x0009BDD0, 0x0021A0F0, 0x0021A0C0},
-    {0x0CC490, SampVersion::R3,    "R3",    0x00069190, 0x00001160, 0x00016F00, 0x00002F1C, 0x00013570, 0x0026E8F4, 0x0009FFE0, 0x0026E8CC, 0x0026E898},
-    {0x0CC4D0, SampVersion::R3_1,  "R3-1",  0x00069190, 0x00001160, 0x00016F00, 0x00002F1C, 0x00013570, 0x0026E8F4, 0x0009FFE0, 0x0026E8CC, 0x0026E898},
-    {0x0CBCB0, SampVersion::R4,    "R4",    0x000698C0, 0x00001170, 0x00017570, 0x0000000C, 0x00013890, 0x0026EA24, 0x000A0720, 0x0026E9FC, 0x0026E9C8},
-    {0x0CBCD0, SampVersion::R4_2,  "R4-2",  0x00069900, 0x00001170, 0x000175C0, 0x00000004, 0x000138C0, 0x0026EA24, 0x000A0750, 0x0026E9FC, 0x0026E9C8},
-    {0x0CBC90, SampVersion::R5_1,  "R5-1",  0x00069900, 0x00001170, 0x000175C0, 0x00000004, 0x000138C0, 0x0026EBAC, 0x000A06F0, 0x0026EB84, 0x0026EB50},
-    {0x0FDB60, SampVersion::DL_R1, "DL-R1", 0x00069340, 0x00001170, 0x000170D0, 0x00000000, 0x000137C0, 0x002ACA3C, 0x000A0530, 0x002ACA14, 0x002AC9E0},
+    {0x31DF13, SampVersion::R1,    "R1",    0x00065C60, 0x00001160, 0x00013CE0, 0x00000004, 0x00010420, 0x0021A10C, 0x0009BD30, 0x0021A0E8, 0x0021A0B8, 0x0021A0B4},
+    {0x3195DD, SampVersion::R2,    "R2",    0x00065D30, 0x00001170, 0x00013DA0, 0x00000000, 0x000104C0, 0x0021A114, 0x0009BDD0, 0x0021A0F0, 0x0021A0C0, 0x0021A0BC},
+    {0x0CC490, SampVersion::R3,    "R3",    0x00069190, 0x00001160, 0x00016F00, 0x00002F1C, 0x00013570, 0x0026E8F4, 0x0009FFE0, 0x0026E8CC, 0x0026E898, 0x0026E894},
+    {0x0CC4D0, SampVersion::R3_1,  "R3-1",  0x00069190, 0x00001160, 0x00016F00, 0x00002F1C, 0x00013570, 0x0026E8F4, 0x0009FFE0, 0x0026E8CC, 0x0026E898, 0x0026E894},
+    {0x0CBCB0, SampVersion::R4,    "R4",    0x000698C0, 0x00001170, 0x00017570, 0x0000000C, 0x00013890, 0x0026EA24, 0x000A0720, 0x0026E9FC, 0x0026E9C8, 0x0026E9C4},
+    {0x0CBCD0, SampVersion::R4_2,  "R4-2",  0x00069900, 0x00001170, 0x000175C0, 0x00000004, 0x000138C0, 0x0026EA24, 0x000A0750, 0x0026E9FC, 0x0026E9C8, 0x0026E9C4},
+    {0x0CBC90, SampVersion::R5_1,  "R5-1",  0x00069900, 0x00001170, 0x000175C0, 0x00000004, 0x000138C0, 0x0026EBAC, 0x000A06F0, 0x0026EB84, 0x0026EB50, 0x0026EB4C},
+    {0x0FDB60, SampVersion::DL_R1, "DL-R1", 0x00069340, 0x00001170, 0x000170D0, 0x00000000, 0x000137C0, 0x002ACA3C, 0x000A0530, 0x002ACA14, 0x002AC9E0, 0x002AC9DC},
 }};
 
 using SampSendCommandFn = void(__thiscall*)(void*, const char*);
@@ -80,14 +81,24 @@ struct RuntimeState {
     bool ownsMinHookInit = false;
 } g_state;
 
-int g_sampOverlayCursorMode = -1;
-bool g_sampOverlayCursorEnabled = false;
-std::uint64_t g_sampOverlayCursorLastApplyMs = 0;
+std::uintptr_t g_overlayCursorGame = 0;
+bool g_overlayCursorNeedsRefresh = false;
+std::uint64_t g_nextCursorAttemptMs = 0;
 
 void ResetOverlayCursorCache() {
-    g_sampOverlayCursorMode = -1;
-    g_sampOverlayCursorEnabled = false;
-    g_sampOverlayCursorLastApplyMs = 0;
+    g_overlayCursorGame = 0;
+    g_overlayCursorNeedsRefresh = false;
+    g_nextCursorAttemptMs = 0;
+}
+
+bool IsSampUiActive(std::uint32_t refOffset, std::uint32_t flagOffset) {
+    __try {
+        const auto object = *reinterpret_cast<const std::uintptr_t*>(g_state.base + refOffset);
+        return object && *reinterpret_cast<const std::int32_t*>(object + flagOffset) == 1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 static void TrimSampNameInPlace(char* s) {
@@ -317,30 +328,54 @@ const char* GetVersionName() {
 void SyncSampOverlayCursor(bool wantUiCursor) {
     if (!g_state.version || !g_state.base)
         return;
+    if (IsSampChatOpen() || IsSampDialogActive() || IsSampScoreboardActive()) {
+        ResetOverlayCursorCache();
+        return;
+    }
+
     constexpr int kModeNone = 0;
     constexpr int kModeLockCam = 2;
-    constexpr std::uint64_t kReassertIntervalMs = 200;
-    const int mode = wantUiCursor ? kModeLockCam : kModeNone;
-    const bool enabled = wantUiCursor;
-    const std::uint64_t now = GetTickCount64();
-    const bool sameAsCache = (g_sampOverlayCursorMode == mode && g_sampOverlayCursorEnabled == enabled);
-    const bool reassert = wantUiCursor && now - g_sampOverlayCursorLastApplyMs >= kReassertIntervalMs;
-    if (sameAsCache && !reassert)
-        return;
-
     __try {
-        const auto ref = reinterpret_cast<const std::uint32_t*>(g_state.base + g_state.version->refGameOffset);
-        const std::uint32_t game = *ref;
+        const auto game = *reinterpret_cast<const std::uintptr_t*>(g_state.base + g_state.version->refGameOffset);
+        if (!game || (g_overlayCursorGame && g_overlayCursorGame != game))
+            ResetOverlayCursorCache();
         if (!game)
             return;
-        auto setCursorMode = reinterpret_cast<SetCursorModeFn>(
+
+        // IDA: R1 uses +0x55. R2 and every later supported build use +0x61.
+        int nativeMode = 0;
+        const auto modeOffset = g_state.version->version == SampVersion::R1 ? 0x55u : 0x61u;
+        std::memcpy(&nativeMode, reinterpret_cast<const void*>(game + modeOffset), sizeof(nativeMode));
+        if (nativeMode != kModeLockCam)
+            g_overlayCursorGame = 0;
+
+        const auto setCursorMode = reinterpret_cast<SetCursorModeFn>(
             g_state.base + g_state.version->setCursorModeOffset);
-        setCursorMode(reinterpret_cast<void*>(static_cast<std::uintptr_t>(game)), mode, enabled);
-        if (!sameAsCache)
-            OrcLogInfo("samp_bridge: overlay cursor mode=%d enabled=%d", mode, enabled ? 1 : 0);
-        g_sampOverlayCursorMode = mode;
-        g_sampOverlayCursorEnabled = enabled;
-        g_sampOverlayCursorLastApplyMs = now;
+        if (!wantUiCursor) {
+            if (g_overlayCursorGame) {
+                setCursorMode(reinterpret_cast<void*>(game), kModeNone, false);
+                OrcLogInfo("samp_bridge: overlay cursor mode=0 enabled=0");
+            }
+            ResetOverlayCursorCache();
+            return;
+        }
+
+        const bool refresh = g_overlayCursorGame && g_overlayCursorNeedsRefresh;
+        if (nativeMode != kModeNone && !refresh)
+            return;
+        const auto now = GetTickCount64();
+        if (now < g_nextCursorAttemptMs)
+            return;
+
+        g_nextCursorAttemptMs = now + 200;
+        setCursorMode(reinterpret_cast<void*>(game), kModeLockCam, true);
+        std::memcpy(&nativeMode, reinterpret_cast<const void*>(game + modeOffset), sizeof(nativeMode));
+        if (nativeMode == kModeLockCam) {
+            g_overlayCursorGame = game;
+            g_overlayCursorNeedsRefresh = false;
+            g_nextCursorAttemptMs = 0;
+            OrcLogInfo("samp_bridge: overlay cursor mode=2 enabled=1 refresh=%d", refresh);
+        }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool s_cursorExLogged = false;
@@ -351,46 +386,20 @@ void SyncSampOverlayCursor(bool wantUiCursor) {
     }
 }
 
-void RelinquishSampOverlayCursor() {
-    ResetOverlayCursorCache();
+void RefreshSampOverlayCursorAfterReset() {
+    g_overlayCursorNeedsRefresh = g_overlayCursorGame != 0;
 }
 
 bool IsSampChatOpen() {
-    if (!g_state.version || !g_state.base)
-        return false;
-    bool opened = false;
-    __try {
-        const auto pInput = reinterpret_cast<const std::uint32_t*>(
-            g_state.base + g_state.version->chatInputOffset);
-        const std::uint32_t input = *pInput;
-        if (input) {
-            const auto pOpened = reinterpret_cast<const std::int32_t*>(input + kChatInputOpenedOffset);
-            opened = (*pOpened == 1);
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        opened = false;
-    }
-    return opened;
+    return g_state.version && IsSampUiActive(g_state.version->chatInputOffset, kChatInputOpenedOffset);
 }
 
 bool IsSampDialogActive() {
-    if (!g_state.version || !g_state.base)
-        return false;
-    bool active = false;
-    __try {
-        const auto pDialog = reinterpret_cast<const std::uint32_t*>(
-            g_state.base + g_state.version->dialogInfoOffset);
-        const std::uint32_t dialog = *pDialog;
-        if (dialog) {
-            const auto pActive = reinterpret_cast<const std::int32_t*>(dialog + kDialogActiveOffset);
-            active = (*pActive == 1);
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        active = false;
-    }
-    return active;
+    return g_state.version && IsSampUiActive(g_state.version->dialogInfoOffset, kDialogActiveOffset);
+}
+
+bool IsSampScoreboardActive() {
+    return g_state.version && IsSampUiActive(g_state.version->scoreboardOffset, 0);
 }
 
 void Shutdown() {
