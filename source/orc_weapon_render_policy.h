@@ -22,19 +22,6 @@ enum class OrcWeaponCloneRenderContract {
     DefaultAtomicCallback,
 };
 
-enum class OrcWeaponBodyRenderStage {
-    DrawingEventAttachmentScene,
-};
-
-constexpr OrcWeaponBodyRenderStage OrcSelectWeaponBodyRenderStage() {
-    return OrcWeaponBodyRenderStage::DrawingEventAttachmentScene;
-}
-
-constexpr bool OrcShouldRenderWeaponBodyInDrawingEvent(bool pluginEnabled,
-    bool hasCachedBodyWeapons) {
-    return pluginEnabled && hasCachedBodyWeapons;
-}
-
 constexpr bool OrcShouldEnterAttachmentScene(bool hasCachedBodyWeapons,
     bool renderObjectsAndSkins) {
     return hasCachedBodyWeapons || renderObjectsAndSkins;
@@ -102,10 +89,6 @@ constexpr OrcWeaponAtomicDispatch OrcSelectWeaponAtomicDispatch(bool preparedCus
     return preparedCustomWeaponDraw || bodyAttachmentDraw
         ? OrcWeaponAtomicDispatch::VanillaWeaponCallback
         : OrcWeaponAtomicDispatch::ReplacementInterception;
-}
-
-constexpr bool OrcShouldRunWeaponBodyCacheSync(bool pluginEnabled, bool playerPresent) {
-    return pluginEnabled && playerPresent;
 }
 
 constexpr bool OrcShouldApplyObjectSuppressionToWeaponBody(bool attachmentSceneRendererAvailable) {

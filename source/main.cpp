@@ -18,6 +18,7 @@
 #include "CPointLights.h"
 #include "CTxdStore.h"
 #include "CScene.h"
+#include "CMirrors.h"
 #include "CEntity.h"
 #include "RenderWare.h"
 #include "ePedType.h"
@@ -2004,14 +2005,12 @@ static const char* g_attachmentScenePhase = "idle";
 static void RenderAttachmentScene(CPlayerPed* player,
     const std::vector<CPed*>& nearbyPeds,
     bool renderBodyWeapons,
-    bool renderObjectsAndSkins) {
+    bool renderObjects) {
     static std::vector<char> objectUsed;
 
     int active = renderBodyWeapons ? 1 : 0;
-    if (renderObjectsAndSkins) {
+    if (renderObjects) {
         objectUsed.assign(g_customObjects.size(), 0);
-        g_attachmentScenePhase = "skinNativeUpdate";
-        OrcSkinNativeUpdateForPeds(player);
         g_attachmentScenePhase = "objectsPrepass";
         OrcObjectsBeginFrame();
         OrcObjectsPrepassLocalPlayer(player, active, objectUsed);
@@ -2021,7 +2020,7 @@ static void RenderAttachmentScene(CPlayerPed* player,
             active++;
     }
     if (!active) {
-        if (renderObjectsAndSkins)
+        if (renderObjects)
             OrcObjectsWhenSkippingRenderNoActive();
         g_attachmentScenePhase = "idle";
         return;
@@ -2077,11 +2076,11 @@ static void RenderAttachmentScene(CPlayerPed* player,
             }
             OrcLogInfoThrottled(496u,
                 5000u,
-                "weapon body pass: path=drawingEventAttachment instances=%d",
+                "weapon body pass: path=worldAttachment instances=%d",
                 rendered);
         }
 
-        if (renderObjectsAndSkins) {
+        if (renderObjects) {
             g_attachmentScenePhase = "objectsLocal";
             OrcObjectsRenderLocalPlayer(player, objectUsed);
             if (g_renderAllPedsObjects) {
@@ -2133,6 +2132,58 @@ bool OrcIsRuntimeShuttingDown() {
     return g_orcRuntimeShuttingDown;
 }
 
+static void UpdateGameFrame(bool drawingFallback);
+static void UpdateAttachmentScene(bool drawBodyInWorld);
+
+using RenderSceneFn = void(__cdecl*)();
+static RenderSceneFn g_originalRenderScene = nullptr;
+static bool g_worldAttachmentHookInstalled = false;
+static bool g_drawingInitialized = false;
+
+static void __cdecl RenderSceneDetour() {
+    g_originalRenderScene();
+    if (!g_drawingInitialized || g_orcRuntimeShuttingDown || CMirrors::bRenderingReflection)
+        return;
+
+    RwCamera* camera = RwCameraGetCurrentCamera();
+    if (!camera || camera != Scene.m_pCamera || !RwCameraGetZRaster(camera))
+        return;
+
+    // World and peds have written depth. Post-processing and the HUD can change that buffer.
+    UpdateGameFrame(true);
+    UpdateAttachmentScene(true);
+}
+
+static void InstallWorldAttachmentHook() {
+    if (g_worldAttachmentHookInstalled)
+        return;
+
+    // Both GTA and SA:MP call this US 1.0 entry. Leave an unknown detour alone.
+    constexpr uintptr_t address = 0x53DF40;
+    constexpr BYTE expected[] = {0xD9, 0x05, 0x2C, 0x13, 0xC8, 0x00};
+    void* target = reinterpret_cast<void*>(address);
+    if (GetModuleHandleW(nullptr) != reinterpret_cast<HMODULE>(0x400000) ||
+        std::memcmp(target, expected, sizeof(expected)) != 0) {
+        OrcLogError("world attachments: RenderScene entry differs from GTA SA 1.0 US; body weapons disabled");
+        return;
+    }
+
+    MH_STATUS status = MH_CreateHook(target, &RenderSceneDetour,
+        reinterpret_cast<void**>(&g_originalRenderScene));
+    if (status == MH_OK) {
+        status = MH_EnableHook(target);
+        if (status != MH_OK) {
+            MH_RemoveHook(target);
+            g_originalRenderScene = nullptr;
+        }
+    }
+    g_worldAttachmentHookInstalled = status == MH_OK;
+    if (g_worldAttachmentHookInstalled)
+        OrcLogInfo("world attachments: RenderScene hook installed at 0x%08X", static_cast<unsigned>(address));
+    else
+        OrcLogError("world attachments: RenderScene hook failed (%s); body weapons disabled", MH_StatusToString(status));
+}
+
 static void OnInitRw() {
     // SilentPatch 1.1.34 binds the menu flag through the instruction operand at 0x53E9AD.
     // Stabilize that binding before a generated inline CALL can be misread as a pointer.
@@ -2140,11 +2191,11 @@ static void OnInitRw() {
     // DllMain других ASI уже завершились: цепляемся после их ранних hooks, а не даём им затереть наш entry.
     OrcWeaponEnsureHeldHooksInstalled();
     OrcWeaponEnsureFireFxHooksInstalled();
+    InstallWorldAttachmentHook();
 }
 static void OnDrawingEvent();
 static void OnPedRenderBefore(CPed* ped);
 static void OnPedRenderAfter(CPed*);
-static void UpdateGameFrame(bool drawingFallback);
 static void OnD3dLost() {
     OrcRestoreWeaponTextureOverrides();
     OrcTextureRemapRestoreAll();
@@ -2166,6 +2217,9 @@ static DWORD g_remotePedCollectionLastErrorLogMs = 0u;
 static DWORD g_heldMaintenanceRetryAfterMs = 0u;
 static unsigned g_heldMaintenanceFailureCount = 0u;
 static DWORD g_heldMaintenanceLastErrorLogMs = 0u;
+static DWORD g_skinNativeUpdateRetryAfterMs = 0u;
+static unsigned g_skinNativeUpdateFailureCount = 0u;
+static DWORD g_skinNativeUpdateLastErrorLogMs = 0u;
 static DWORD g_weaponBodyCacheSyncLastErrorLogMs = 0u;
 static DWORD g_attachmentSceneRetryAfterMs = 0u;
 static unsigned g_attachmentSceneFailureCount = 0u;
@@ -2268,6 +2322,19 @@ static int OrcHeldMaintenanceSehFilter(EXCEPTION_POINTERS* exceptionInfo) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+static int OrcSkinNativeUpdateSehFilter(EXCEPTION_POINTERS* exceptionInfo) {
+    ++g_skinNativeUpdateFailureCount;
+    const DWORD nowMs = GetTickCount();
+    g_skinNativeUpdateRetryAfterMs = nowMs + OrcRuntimeRetryDelayMs(g_skinNativeUpdateFailureCount);
+    if (OrcRuntimeFailureNeedsLog(nowMs, g_skinNativeUpdateLastErrorLogMs)) {
+        return OrcLogRuntimePathSeh("skinNativeUpdate",
+            "updatePeds",
+            "retryWithBackoff",
+            exceptionInfo);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 static int OrcAttachmentSceneRenderSehFilter(EXCEPTION_POINTERS* exceptionInfo) {
     g_attachmentSceneRendererHealthy = false;
     ++g_attachmentSceneFailureCount;
@@ -2296,13 +2363,94 @@ static int OrcRuntimeAttachmentReleaseSehFilter(EXCEPTION_POINTERS* exceptionInf
         exceptionInfo);
 }
 
+static CPlayerPed* FindAttachmentPlayer() {
+    if (!g_enabled || g_localPlayerLookupDisabledAfterSeh)
+        return nullptr;
+    __try {
+        return FindPlayerPed(0);
+    } __except (OrcLocalPlayerLookupSehFilter(GetExceptionInformation())) {
+        return nullptr;
+    }
+}
+
+static void MaintainAttachmentRuntime() {
+    static bool instancesReleased = false;
+    CPlayerPed* player = FindAttachmentPlayer();
+    if (!player) {
+        // If lookup itself failed, leave possibly related instances to the shutdown path.
+        if ((!g_enabled || !g_localPlayerLookupDisabledAfterSeh) &&
+            !instancesReleased && !g_runtimeAttachmentReleaseDisabledAfterSeh) {
+            __try {
+                ReleaseRuntimeAttachmentInstances();
+                instancesReleased = true;
+            } __except (OrcRuntimeAttachmentReleaseSehFilter(GetExceptionInformation())) {}
+        }
+        return;
+    }
+    instancesReleased = false;
+    const DWORD nowMs = GetTickCount();
+    if (OrcRuntimeRetryWindowOpen(g_heldMaintenanceRetryAfterMs, nowMs)) {
+        __try {
+            MaintainHeldWeaponInstances();
+            g_heldMaintenanceRetryAfterMs = 0u;
+            g_heldMaintenanceFailureCount = 0u;
+        } __except (OrcHeldMaintenanceSehFilter(GetExceptionInformation())) {}
+    }
+    if (OrcRuntimeRetryWindowOpen(g_skinNativeUpdateRetryAfterMs, nowMs)) {
+        // Native model changes can replace the ped's clump. Run them after stock held rendering.
+        __try {
+            OrcSkinNativeUpdateForPeds(player);
+            g_skinNativeUpdateRetryAfterMs = 0u;
+            g_skinNativeUpdateFailureCount = 0u;
+        } __except (OrcSkinNativeUpdateSehFilter(GetExceptionInformation())) {}
+    }
+}
+
+static void UpdateAttachmentScene(bool drawBodyInWorld) {
+    CPlayerPed* player = FindAttachmentPlayer();
+    if (!player)
+        return;
+
+    static std::vector<CPed*> nearbyPeds;
+    const DWORD nowMs = GetTickCount();
+    if (OrcRuntimeRetryWindowOpen(g_remotePedCollectionRetryAfterMs, nowMs)) {
+        __try {
+            CollectNearbyPeds(player, nearbyPeds);
+            g_remotePedCollectionRetryAfterMs = 0u;
+            g_remotePedCollectionFailureCount = 0u;
+        } __except (OrcRemotePedCollectionSehFilter(GetExceptionInformation())) {
+            nearbyPeds.clear();
+        }
+    } else {
+        nearbyPeds.clear();
+    }
+
+    if (drawBodyInWorld) {
+        __try {
+            SyncWeaponBodyCaches(player, nearbyPeds, g_attachmentSceneRendererHealthy);
+        } __except (OrcWeaponBodyCacheSyncSehFilter(GetExceptionInformation())) {}
+    }
+
+    const bool renderBodyWeapons = drawBodyInWorld && OrcWeaponHasCachedBodyWeapons();
+    const bool renderObjects = OrcRuntimeRetryWindowOpen(g_attachmentSceneRetryAfterMs, nowMs);
+    if (OrcShouldEnterAttachmentScene(renderBodyWeapons, renderObjects)) {
+        __try {
+            RenderAttachmentScene(player, nearbyPeds, renderBodyWeapons, renderObjects);
+            if (renderObjects) {
+                g_attachmentSceneRendererHealthy = true;
+                g_attachmentSceneRetryAfterMs = 0u;
+                g_attachmentSceneFailureCount = 0u;
+            }
+        } __except (OrcAttachmentSceneRenderSehFilter(GetExceptionInformation())) {}
+    }
+}
+
 static void OnDrawingEvent() {
     if (g_orcRuntimeShuttingDown)
         return;
 
-    static bool inited = false;
-    if (!inited) {
-        inited = true;
+    if (!g_drawingInitialized) {
+        g_drawingInitialized = true;
         __try {
             SetupDefaults();
             SaveDefaultConfig();
@@ -2335,76 +2483,9 @@ static void OnDrawingEvent() {
     // После смены модели педа (Invalidate) — финальный DFF/имя для `ResolveWeaponsPresetIniForPed`.
     OrcWeaponSkinRuntimeCachesPrewarmOnIdle();
 
-    static std::vector<CPed*> nearbyPeds;
-    static bool attachmentInstancesReleased = false;
-    CPlayerPed* player = nullptr;
-    if (g_enabled && !g_localPlayerLookupDisabledAfterSeh) {
-        __try {
-            player = FindPlayerPed(0);
-        } __except (OrcLocalPlayerLookupSehFilter(GetExceptionInformation())) {}
-    }
-    if (!g_enabled || (!player && !g_localPlayerLookupDisabledAfterSeh)) {
-        nearbyPeds.clear();
-        if (!attachmentInstancesReleased && !g_runtimeAttachmentReleaseDisabledAfterSeh) {
-            __try {
-                ReleaseRuntimeAttachmentInstances();
-                attachmentInstancesReleased = true;
-            } __except (OrcRuntimeAttachmentReleaseSehFilter(GetExceptionInformation())) {}
-        }
-    } else if (player) {
-        attachmentInstancesReleased = false;
-        const DWORD collectionNowMs = GetTickCount();
-        const bool remoteCollectionRetryWindowOpen =
-            OrcRuntimeRetryWindowOpen(g_remotePedCollectionRetryAfterMs, collectionNowMs);
-        if (remoteCollectionRetryWindowOpen) {
-            __try {
-                CollectNearbyPeds(player, nearbyPeds);
-                g_remotePedCollectionRetryAfterMs = 0u;
-                g_remotePedCollectionFailureCount = 0u;
-            } __except (OrcRemotePedCollectionSehFilter(GetExceptionInformation())) {
-                nearbyPeds.clear();
-            }
-        } else {
-            nearbyPeds.clear();
-        }
-
-        const DWORD nowMs = GetTickCount();
-        if (OrcRuntimeRetryWindowOpen(g_heldMaintenanceRetryAfterMs, nowMs)) {
-            __try {
-                MaintainHeldWeaponInstances();
-                g_heldMaintenanceRetryAfterMs = 0u;
-                g_heldMaintenanceFailureCount = 0u;
-            } __except (OrcHeldMaintenanceSehFilter(GetExceptionInformation())) {}
-        }
-
-        if (OrcShouldRunWeaponBodyCacheSync(g_enabled, player != nullptr)) {
-            __try {
-                SyncWeaponBodyCaches(player,
-                    nearbyPeds,
-                    g_attachmentSceneRendererHealthy);
-            } __except (OrcWeaponBodyCacheSyncSehFilter(GetExceptionInformation())) {}
-        }
-
-        const bool renderBodyWeapons =
-            OrcShouldRenderWeaponBodyInDrawingEvent(g_enabled, OrcWeaponHasCachedBodyWeapons());
-        const bool renderObjectsAndSkins =
-            OrcRuntimeRetryWindowOpen(g_attachmentSceneRetryAfterMs, nowMs);
-        if (OrcShouldEnterAttachmentScene(renderBodyWeapons, renderObjectsAndSkins)) {
-            __try {
-                RenderAttachmentScene(player, nearbyPeds, renderBodyWeapons, renderObjectsAndSkins);
-                if (renderObjectsAndSkins) {
-                    g_attachmentSceneRendererHealthy = true;
-                    g_attachmentSceneRetryAfterMs = 0u;
-                    g_attachmentSceneFailureCount = 0u;
-                }
-            } __except (OrcAttachmentSceneRenderSehFilter(GetExceptionInformation())) {}
-        }
-
-    } else {
-        // `FindPlayerPed` itself faulted and was isolated. Do not dereference a synthetic/null player or destroy
-        // possibly related instances from the same damaged state.
-        nearbyPeds.clear();
-    }
+    MaintainAttachmentRuntime();
+    if (!g_worldAttachmentHookInstalled)
+        UpdateAttachmentScene(false);
     overlay::DrawFrame();
     FlushPendingMainIniSave();
 }
