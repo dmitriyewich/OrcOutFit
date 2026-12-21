@@ -1,0 +1,5 @@
+EXPORTS
+    Ext_GetPedRemap @1
+    Ext_SetAllPedRemaps @2
+    Ext_SetPedRemap @3
+    OrcOutFit_QueryPedAssetsV1 @4

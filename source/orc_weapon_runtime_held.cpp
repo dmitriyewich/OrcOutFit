@@ -12,6 +12,7 @@
 #include "orc_app.h"
 #include "orc_attach.h"
 #include "orc_log.h"
+#include "orc_ped_assets.h"
 #include "orc_render.h"
 #include "orc_types.h"
 #include "orc_weapon_assets.h"
@@ -323,6 +324,7 @@ bool DrawReplacement(HeldDrawScope& scope, bool drawMesh = true) {
             held.weaponType, held.replacementKey.c_str(), scope.left);
     } else if (drawMesh) {
         replacement.drawnFrame = g_heldFrame;
+        OrcRecordRenderedWeaponAsset(scope.ped, OrcPedAssetKind::HeldWeapon, held.replacementKey);
         if (g_heldWeaponTrace >= 1 && g_orcLogLevel >= OrcLogLevel::Info)
             OrcLogInfoThrottled(scope.left ? 538u : 37u, 2500u,
                 "held weapon: replacement draw wt=%d key=%s left=%d stock=%p",

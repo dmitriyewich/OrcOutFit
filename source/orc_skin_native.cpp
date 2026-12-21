@@ -45,6 +45,8 @@ struct PedNativeSkinState {
     NativeSkinTargetKind targetKind = NativeSkinTargetKind::Custom;
     int standardModelId = -1;
     std::string skinName;
+    std::string dffPath;
+    std::string txdPath;
     std::string remapKey;
     std::string remapFallbackKey;
     int txdSlot = -1;
@@ -62,6 +64,8 @@ struct NativeSkinTarget {
     NativeSkinTargetKind kind = NativeSkinTargetKind::Custom;
     int standardModelId = -1;
     std::string_view name;
+    std::string_view dffPath;
+    std::string_view txdPath;
     std::string_view remapKey;
     std::string_view remapFallbackKey;
     int txdSlot = -1;
@@ -571,6 +575,8 @@ static void FillNativeStateFromTarget(PedNativeSkinState& state,
     state.targetKind = target.kind;
     state.standardModelId = target.standardModelId;
     state.skinName = target.name;
+    state.dffPath = target.dffPath;
+    state.txdPath = target.txdPath;
     state.remapKey = target.remapKey.empty() ? target.name : target.remapKey;
     state.remapFallbackKey = target.remapFallbackKey;
     state.txdSlot = target.txdSlot;
@@ -582,6 +588,8 @@ static NativeSkinTarget DescribeNativeTarget(const OrcResolvedPedSkin& resolved)
     NativeSkinTarget target;
     if (const auto* skin = resolved.custom) {
         target.name = skin->name;
+        target.dffPath = skin->dffPath;
+        target.txdPath = skin->txdPath;
         target.remapKey = skin->remapKey;
         target.remapFallbackKey = skin->remapFallbackKey;
     } else if (const auto* skin = resolved.standard) {
@@ -1095,6 +1103,8 @@ bool OrcSkinNativeGetActiveInfo(CPed* ped, OrcNativeSkinActiveInfo& out) {
     out.txdSlot = state.txdSlot;
     out.clump = state.appliedClump;
     out.dffName = state.remapKey.empty() ? state.skinName.c_str() : state.remapKey.c_str();
+    out.dffPath = state.dffPath.empty() ? nullptr : state.dffPath.c_str();
+    out.txdPath = state.txdPath.empty() ? nullptr : state.txdPath.c_str();
     out.fallbackDffName = state.remapFallbackKey.empty() ? nullptr : state.remapFallbackKey.c_str();
     return true;
 }

@@ -12,6 +12,8 @@ struct OrcNativeSkinActiveInfo {
     RpClump* clump = nullptr;
     const char* dffName = nullptr;
     const char* fallbackDffName = nullptr;
+    const char* dffPath = nullptr;
+    const char* txdPath = nullptr;
 };
 
 void OrcSkinNativeUpdateForPeds(CPlayerPed* localPlayer);

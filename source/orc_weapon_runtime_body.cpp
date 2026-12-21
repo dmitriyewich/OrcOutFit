@@ -22,6 +22,7 @@
 #include "orc_app.h"
 #include "orc_attach.h"
 #include "orc_log.h"
+#include "orc_ped_assets.h"
 #include "orc_render.h"
 #include "orc_types.h"
 #include "orc_weapon_assets.h"
@@ -212,6 +213,8 @@ static bool RenderOneWeapon(CPed* ped, RenderedWeapon& r) {
         : nullptr;
     const bool rendered = RenderBodyWeaponWithLighting(ped, r, lightPos, textureAsset);
     r.drawFailed = !rendered;
+    if (rendered && r.usesReplacementMesh)
+        OrcRecordRenderedWeaponAsset(ped, OrcPedAssetKind::BodyWeapon, r.replacementKey);
     return rendered;
 }
 struct WantedBodyWeapon {

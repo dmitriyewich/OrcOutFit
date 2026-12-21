@@ -31,6 +31,7 @@
 #include "orc_ini_cache.h"
 #include "orc_log.h"
 #include "orc_path.h"
+#include "orc_ped_assets.h"
 #include "orc_render.h"
 #include "orc_types.h"
 
@@ -690,7 +691,7 @@ void DiscoverCustomObjectsAndEnsureIni() {
         const std::string base = OrcBaseNameNoExt(fname);
         CustomObjectCfg o;
         o.name = base;
-        o.dffPath = OrcJoinPath(dir, base + ".dff");
+        o.dffPath = OrcJoinPath(dir, fname);
         o.txdPath = OrcFindBestTxdPath(dir, base);
         o.iniPath = OrcJoinPath(dir, base + ".ini");
         CreateObjectIniStubIfMissing(o.iniPath, base);
@@ -862,11 +863,12 @@ static void RenderCustomObject(CPed* ped, CustomObjectCfg& o, const CustomObject
         auto* clump = reinterpret_cast<RpClump*>(o.rwObject);
         if (!clump) return;
         RpClumpForAllAtomics(clump, OrcPrepAtomicCB, nullptr);
-        RpClumpRender(clump);
+        if (!RpClumpRender(clump)) return;
     } else {
         OrcPrepAtomicCB(atomic, nullptr);
-        atomic->renderCallBack(atomic);
+        if (!atomic->renderCallBack(atomic)) return;
     }
+    OrcRecordRenderedPedAsset(ped, OrcPedAssetKind::Object, o.dffPath.c_str(), o.txdPath.c_str());
 }
 
 static RenderedStandardObject* EnsureStandardObjectInstance(CPed* ped, const StandardObjectSlotCfg& cfg, const CustomObjectSkinParams& p) {

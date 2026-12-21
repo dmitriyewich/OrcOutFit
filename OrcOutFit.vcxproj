@@ -57,6 +57,11 @@
     <OrcGenerateDebugInformation Condition="'$(OrcBuildPdb)'=='true'">true</OrcGenerateDebugInformation>
     <OrcGenerateDebugInformation Condition="'$(OrcBuildPdb)'!='true'">false</OrcGenerateDebugInformation>
   </PropertyGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <ModuleDefinitionFile>source\OrcOutFit.def</ModuleDefinitionFile>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
@@ -122,6 +127,7 @@
     <ClCompile Include="source\orc_objects.cpp" />
     <ClCompile Include="source\orc_skins.cpp" />
     <ClCompile Include="source\orc_skin_native.cpp" />
+    <ClCompile Include="source\orc_ped_assets.cpp" />
     <ClCompile Include="source\orc_silentpatch_compat.cpp" />
     <ClCompile Include="source\orc_attach.cpp" />
     <ClCompile Include="source\orc_path.cpp" />

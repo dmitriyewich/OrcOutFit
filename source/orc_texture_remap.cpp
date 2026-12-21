@@ -1613,14 +1613,14 @@ void OrcTextureRemapOnPedSetModel(CPed* ped, int) {
     g_pedTextureRemaps.erase(cached);
 }
 
-extern "C" int32_t __declspec(dllexport) Ext_GetPedRemap(CPed* ped, int index) {
+extern "C" int32_t Ext_GetPedRemap(CPed* ped, int index) {
     PedTextureRemapState* state = EnsureActiveTextureRemapState(ped);
     if (!state || index < 0 || index >= state->slotCount)
         return -1;
     return GetSelectedRemap(state->slots[(size_t)index]);
 }
 
-extern "C" void __declspec(dllexport) Ext_SetPedRemap(CPed* ped, int index, int num) {
+extern "C" void Ext_SetPedRemap(CPed* ped, int index, int num) {
     PedTextureRemapState* state = EnsureActiveTextureRemapState(ped);
     if (!state || index < 0 || index >= state->slotCount)
         return;
@@ -1628,7 +1628,7 @@ extern "C" void __declspec(dllexport) Ext_SetPedRemap(CPed* ped, int index, int 
     SetRealRemapSelection(s, num);
 }
 
-extern "C" void __declspec(dllexport) Ext_SetAllPedRemaps(CPed* ped, int num) {
+extern "C" void Ext_SetAllPedRemaps(CPed* ped, int num) {
     PedTextureRemapState* state = EnsureActiveTextureRemapState(ped);
     if (!state)
         return;

@@ -33,6 +33,7 @@
 #include "orc_attach.h"
 #include "orc_log.h"
 #include "orc_path.h"
+#include "orc_ped_assets.h"
 #include "orc_random_pick.h"
 #include "orc_render.h"
 #include "orc_types.h"
@@ -165,6 +166,14 @@ static int FindWeaponReplacementAssetIndexByKeyLower(const std::string& keyLower
 static WeaponReplacementAsset* FindWeaponReplacementAssetByKey(const std::string& keyLower) {
     const int index = FindWeaponReplacementAssetIndexByKeyLower(keyLower);
     return index >= 0 ? &g_weaponReplacementAssets[(size_t)index] : nullptr;
+}
+
+void OrcRecordRenderedWeaponAsset(CPed* ped, OrcPedAssetKind kind, const std::string& key) {
+    if (!OrcWantsRenderedPedAsset(ped, kind))
+        return;
+    const auto* asset = FindWeaponReplacementAssetByKey(key);
+    if (asset && asset->rwObject && asset->txd)
+        OrcRecordRenderedPedAsset(ped, kind, asset->dffPath.c_str(), asset->txdPath.c_str());
 }
 
 static std::unordered_map<std::string, WeaponReplacementStickyChoiceSnapshot> SnapshotWeaponReplacementStickyChoices() {
