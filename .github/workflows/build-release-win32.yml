@@ -21,20 +21,24 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+      asi_sha256: ${{ steps.checksum.outputs.sha256 }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
 
       - name: Build static OpenAL Soft (Win32)
         shell: pwsh
@@ -54,18 +58,56 @@ jobs:
         shell: pwsh
         run: msbuild OrcOutFit.sln /t:Build "/p:Configuration=Release;Platform=x86;PlatformToolset=v143;OrcBuildPdb=false" /p:OrcOpenAlSkipPreBuild=true
 
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+      - name: Record ASI checksum
+        id: checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -LiteralPath 'build/Release/OrcOutFit.asi' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          Write-Host "$hash  OrcOutFit.asi"
+
+      - name: Package OrcOutFit.asi as the only file in the workflow artifact
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: OrcOutFit-Release-Win32
-          path: |
-            build/Release/OrcOutFit.asi
+          path: build/Release/OrcOutFit.asi
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload release asset
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            build/Release/OrcOutFit.asi
+  publish_release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+
+    steps:
+      - name: Download and verify the original single-file ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          ASI_SHA256: ${{ needs.build.outputs.asi_sha256 }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > OrcOutFit.zip
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          archive = Path('OrcOutFit.zip')
+          with ZipFile(archive) as package:
+              if package.namelist() != ['OrcOutFit.asi']:
+                  raise SystemExit('Expected only OrcOutFit.asi at the ZIP root')
+              if hashlib.sha256(package.read('OrcOutFit.asi')).hexdigest() != os.environ['ASI_SHA256']:
+                  raise SystemExit('Archived ASI differs from the Win32 build')
+          print(hashlib.sha256(archive.read_bytes()).hexdigest(), archive.name)
+          PY
+
+      - name: Upload OrcOutFit.zip with the OrcOutFit.asi display label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" 'OrcOutFit.zip#OrcOutFit.asi'
