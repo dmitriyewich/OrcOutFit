@@ -16,7 +16,8 @@ struct OrcNativeSkinActiveInfo {
 
 void OrcSkinNativeUpdateForPeds(CPlayerPed* localPlayer);
 bool OrcSkinNativeIsPedModelChangeUnsafe(CPed* ped);
-const char* OrcSkinNativeValidateTemplate(RpClump* clump);
+bool OrcSkinNativeChangeBaseModel(CPlayerPed* ped, int modelId);
+const char* OrcSkinNativeValidateTemplate(RpClump* clump, bool custom = false);
 void OrcSkinNativeInstallHooks();
 void OrcSkinNativeOnPedSetModel(CPed* ped, int modelId);
 void OrcSkinNativeClearRuntimeState();

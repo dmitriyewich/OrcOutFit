@@ -16,6 +16,8 @@ class CPlayerPed;
 /// `CPools::GetPedRef` с проверкой null и SEH на освобождённый ped (SA:MP / audio).
 int OrcSafeGetPedRef(CPed* ped);
 CPed* OrcSafeGetPed(int pedRef);
+// For pool references where zero is valid. Compare the result with the expected ped.
+CPed* OrcGetLivePedAtRef(int pedRef);
 bool OrcIsRuntimeShuttingDown();
 
 extern char g_iniPath[MAX_PATH];
@@ -145,6 +147,7 @@ struct OrcResolvedPedSkin {
     StandardSkinCfg* standard = nullptr;
     bool isLocalPed = false;
     bool fromRandomPool = false;
+    bool retryNickLookup = false;
 };
 const char* OrcGetSelectedManualSkinDffName();
 // Late updates resolve only the manual and nickname bindings. Random skins are assigned on SetModelIndex.
@@ -154,6 +157,7 @@ bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s);
 void OrcReleaseCustomSkinTxd(int txdSlot);
 void OrcSkinsReleaseAssets();
 void OrcSkinsShutdown();
+void OrcReleasePedRandomSkinChoice(CPed* ped);
 void OrcSkinsPruneRandomSelections();
 void OrcSkinsPruneUnusedAssets();
 

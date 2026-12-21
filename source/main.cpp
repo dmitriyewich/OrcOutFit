@@ -1826,14 +1826,7 @@ bool SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& 
 
 static bool TrySetLocalPlayerModel(CPlayerPed* player, int modelId) {
     __try {
-        // Delete pairs the streaming link and references with the old model ID.
-        if (player->m_pRwObject) {
-            player->DeleteRwObject();
-            if (player->m_pRwObject)
-                return false;
-        }
-        player->SetModelIndex(modelId);
-        return player->m_nModelIndex == modelId && player->m_pRwObject && player->m_pRwObject->type == rpCLUMP;
+        return OrcSkinNativeChangeBaseModel(player, modelId);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         OrcLogError("ApplyPendingLocalPlayerModel: model %d change SEH ex=0x%08X", modelId, GetExceptionCode());
         return false;
@@ -1870,30 +1863,16 @@ static void ApplyPendingLocalPlayerModel() {
     }
 
     OrcWeaponClearLocalRendered();
-    CBaseModelInfo* previousModel = CModelInfo::GetModelInfo(previousModelId);
-    if (previousModel)
-        previousModel->AddRef();
-    bool applied = false;
-    __try {
-        applied = TrySetLocalPlayerModel(p, modelId);
-        if (!applied) {
-            const bool keptPrevious = previousObject && p->m_pRwObject == previousObject &&
-                p->m_nModelIndex == previousModelId;
-            const bool restored = keptPrevious || (previousModel && previousModel->m_pRwObject &&
-                TrySetLocalPlayerModel(p, previousModelId));
-            OrcLogError("ApplyPendingLocalPlayerModel: model %d failed, previous model %d available=%d",
-                modelId, previousModelId, restored ? 1 : 0);
-        }
-    } __finally {
-        if (previousModel)
-            previousModel->RemoveRef();
+    const bool applied = TrySetLocalPlayerModel(p, modelId);
+    if (!applied) {
+        OrcLogError("ApplyPendingLocalPlayerModel: model %d failed, previous model %d", modelId, previousModelId);
+        return;
     }
     InvalidatePerSkinWeaponCache();
     InvalidateObjectSkinParamCache();
     InvalidateStandardObjectSkinParamCache();
     OrcObjectsDestroyAllStandardInstances();
-    if (applied)
-        OrcLogInfo("ApplyPendingLocalPlayerModel: set local ped model id=%d", modelId);
+    OrcLogInfo("ApplyPendingLocalPlayerModel: set local ped model id=%d", modelId);
 }
 
 
@@ -2123,6 +2102,19 @@ CPed* OrcSafeGetPed(int pedRef) {
         return nullptr;
     __try {
         return CPools::GetPed(pedRef);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+CPed* OrcGetLivePedAtRef(int pedRef) {
+    auto* pool = CPools::ms_pPedPool;
+    // CPool encodes a free slot in the high bit of the reference's low byte.
+    if (g_orcRuntimeShuttingDown || !pool || !pool->m_pObjects || !pool->m_byteMap || pedRef < 0 || (pedRef & 0x80))
+        return nullptr;
+    __try {
+        // The first pool slot may also have generation zero after the counter wraps.
+        return pool->GetAtRef(pedRef);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }

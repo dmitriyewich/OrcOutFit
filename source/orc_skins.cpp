@@ -3,7 +3,6 @@
 #include "plugin.h"
 #include "CPed.h"
 #include "CPlayerPed.h"
-#include "CPools.h"
 #include "CTxdStore.h"
 #include "RenderWare.h"
 
@@ -140,19 +139,6 @@ static bool IsValidSkinRandomChoice(const SkinRandomPool& pool, int choice) {
         !pool.variants[static_cast<size_t>(choice)].loadFailed;
 }
 
-static CPed* GetRandomPedByRef(int pedRef) {
-    auto* pool = CPools::ms_pPedPool;
-    // CPool encodes a free slot in the high bit of the reference's low byte.
-    if (!pool || pedRef < 0 || (pedRef & 0x80))
-        return nullptr;
-    __try {
-        // The first pool slot may also have generation zero after the counter wraps.
-        return pool->GetAtRef(pedRef);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
 static void ReleasePedRandomSkinTrackedChoice(const PedRandomSkinState& state) {
     if (g_skinRandomStatePickMode == ORC_RANDOM_PICK_RANDOM)
         return;
@@ -168,9 +154,17 @@ static void ReleasePedRandomSkinTrackedChoice(const PedRandomSkinState& state) {
     }
 }
 
+void OrcReleasePedRandomSkinChoice(CPed* ped) {
+    const auto it = g_pedRandomSkinIdx.find(ped);
+    if (it == g_pedRandomSkinIdx.end())
+        return;
+    ReleasePedRandomSkinTrackedChoice(it->second);
+    g_pedRandomSkinIdx.erase(it);
+}
+
 static void PrunePedRandomSkinMap() {
     for (auto it = g_pedRandomSkinIdx.begin(); it != g_pedRandomSkinIdx.end();) {
-        if (GetRandomPedByRef(it->second.pedRef) != it->first) {
+        if (OrcGetLivePedAtRef(it->second.pedRef) != it->first) {
             ReleasePedRandomSkinTrackedChoice(it->second);
             it = g_pedRandomSkinIdx.erase(it);
         } else {
@@ -266,14 +260,13 @@ static bool ResolveRandomSkinForPedModel(CPed* ped, int modelId, CustomSkinCfg**
             !IsValidSkinRandomChoice(*pool, it->second.variant)) {
             pool->choicesDirty = true;
         }
-        ReleasePedRandomSkinTrackedChoice(it->second);
-        g_pedRandomSkinIdx.erase(it);
+        OrcReleasePedRandomSkinChoice(ped);
         it = g_pedRandomSkinIdx.end();
     }
     if (!pool)
         return false;
     if (it == g_pedRandomSkinIdx.end()) {
-        if (GetRandomPedByRef(pedRef) != ped)
+        if (OrcGetLivePedAtRef(pedRef) != ped)
             return false;
         if (g_skinRandomStatePickMode != ORC_RANDOM_PICK_RANDOM)
             PrunePedRandomSkinMap();
@@ -491,7 +484,7 @@ bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s) {
         DestroyCustomSkinInstance(s);
         return fail("DFF clump load failed", s.dffPath.c_str());
     }
-    if (const char* reason = OrcSkinNativeValidateTemplate(clump)) {
+    if (const char* reason = OrcSkinNativeValidateTemplate(clump, true)) {
         DestroyCustomSkinInstance(s);
         return fail(reason, s.dffPath.c_str());
     }
@@ -855,7 +848,7 @@ static void PreserveRandomSkinSelections(std::unordered_map<int, SkinRandomPool>
     for (auto it = g_pedRandomSkinIdx.begin(); it != g_pedRandomSkinIdx.end();) {
         PedRandomSkinState& state = it->second;
         auto next = pools.find(state.modelId);
-        CPed* ped = GetRandomPedByRef(state.pedRef);
+        CPed* ped = OrcGetLivePedAtRef(state.pedRef);
         if (!ped || ped != it->first || ped->m_nModelIndex != state.modelId || next == pools.end()) {
             it = g_pedRandomSkinIdx.erase(it);
             continue;
@@ -1086,6 +1079,8 @@ OrcResolvedPedSkin OrcResolveSkinForPed(CPed* ped, CPlayerPed* localPlayer) {
                 result.standard = FindNickStandardSkin(nickLower);
                 if (result.standard)
                     return result;
+            } else {
+                result.retryNickLookup = !result.isLocalPed;
             }
         }
     }
