@@ -15,8 +15,6 @@
 #include "imgui.h"
 
 #include "eWeaponType.h"
-#include "ePedType.h"
-#include "eModelID.h"
 #include "CWeaponInfo.h"
 #include "common.h"
 #include "CPed.h"
@@ -410,14 +408,8 @@ void OrcWeaponsUiDrawWeaponsTab() {
                     saveGlobalFeedback.Report(written);
                 }
                 saveGlobalFeedback.Draw();
-                CPlayerPed* pl = FindPlayerPed(0);
-                const bool blockSkinSave = pl && pl->m_nPedType == PED_TYPE_PLAYER1 &&
-                    (int)pl->m_nModelIndex == MODEL_PLAYER && !samp_bridge::IsSampPresent();
-                if (blockSkinSave) {
-                    OrcUiTextDisabledWrapped(WT(OrcTextId::PerSkinPresetDisabledForCj));
-                } else if (skinRowOk) {
+                if (skinRowOk)
                     DrawSaveSkinPresetButton(pedSkins[(size_t)g_uiWeaponSkinListIdx].first);
-                }
 
             }
 
@@ -515,14 +507,8 @@ void OrcWeaponsUiDrawWeaponsTab() {
                 if (OrcUiDragFloat("held_rz", WT(OrcTextId::RotationZ), &rzd, 0.5f, -180.0f, 180.0f, "%.1f")) ch.rz = rzd * D2R;
                 OrcUiDragFloat("held_sc", WT(OrcTextId::Scale), &ch.scale, 0.01f, 0.05f, 10.0f, "%.3f");
                 ImGui::Separator();
-                CPlayerPed* plH = FindPlayerPed(0);
-                const bool blockSkinSaveH = plH && plH->m_nPedType == PED_TYPE_PLAYER1 &&
-                    (int)plH->m_nModelIndex == MODEL_PLAYER && !samp_bridge::IsSampPresent();
-                if (blockSkinSaveH) {
-                    OrcUiTextDisabledWrapped(WT(OrcTextId::PerSkinPresetDisabledForCj));
-                } else if (skinRowOk) {
+                if (skinRowOk)
                     DrawSaveSkinPresetButton(pedSkins[(size_t)g_uiWeaponSkinListIdx].first);
-                }
             }
             OrcUiEndTabItem();
         }

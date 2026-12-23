@@ -144,7 +144,7 @@
     X(Scale, "Масштаб", "Scale") \
     X(ScaleXyz, "Масштаб X/Y/Z", "Scale X/Y/Z") \
     X(SaveToGlobal, "Записать глобальные позы на теле", "Write global body poses") \
-    X(PerSkinPresetDisabledForCj, "Пресет скина: отключен только для CJ в одиночной игре. Используйте SA:MP или кнопку Надеть этот скин, чтобы сменить модель.", "Per-skin preset: disabled for single-player CJ only. Use SA:MP or Wear this skin to change model.") \
+    X(CjSkinLabelFormat, "CJ (%s) [%d]", "CJ (%s) [%d]") \
     X(SaveToSkinWeapons, "Записать позы в пресет скина", "Write poses to skin preset") \
     X(ToggleCommandAndKeyFormat, "Меню: %s | %s", "Toggle: %s | %s") \
     X(ToggleChatFormat, "Меню (чат): %s", "Toggle (chat): %s") \

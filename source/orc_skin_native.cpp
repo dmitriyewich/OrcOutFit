@@ -13,6 +13,7 @@
 #include "CTxdStore.h"
 #include "CVisibilityPlugins.h"
 #include "ePedState.h"
+#include "eModelID.h"
 #include "eModelInfoType.h"
 #include "RenderWare.h"
 
@@ -171,6 +172,13 @@ static bool NativeStateTracksClump(const PedNativeSkinState& state, const CPed* 
 
 static bool NativeStateOwnsCurrentClump(const PedNativeSkinState& state, const CPed* ped) {
     return !state.failed && NativeStateTracksClump(state, ped);
+}
+
+static bool IsOriginalCjSelection(const OrcResolvedPedSkin& resolved, int baseModelId) {
+    // CClothes rebuilds the template for model 0 and calls SetModelIndex.
+    // Selecting stock CJ on the same base must leave that path to GTA.
+    return baseModelId == MODEL_PLAYER && !resolved.custom && resolved.standard &&
+        resolved.standard->modelId == MODEL_PLAYER;
 }
 
 static bool IsLocallyManagedSkin(const OrcResolvedPedSkin& resolved) {
@@ -767,13 +775,18 @@ static void UpdateNativePed(CPed* ped, CPlayerPed* localPlayer) {
         return;
 
     const OrcResolvedPedSkin resolved = OrcResolveSkinForPed(ped, localPlayer);
+    const int baseModelId = ped->m_nModelIndex;
+    if (IsOriginalCjSelection(resolved, baseModelId)) {
+        if (current != g_nativeSkinStates.end() && RestoreNativeState(ref, current->second))
+            OrcReleasePedRandomSkinChoice(ped);
+        return;
+    }
     if ((!resolved.custom && !resolved.standard) || !IsLocallyManagedSkin(resolved)) {
         if (current != g_nativeSkinStates.end() && current->second.managedLocally)
             RestoreNativeState(ref, current->second);
         return;
     }
 
-    const int baseModelId = ped->m_nModelIndex;
     NativeSkinTarget target = DescribeNativeTarget(resolved);
     const bool matches = current != g_nativeSkinStates.end() &&
         current->second.assetsRevision == g_nativeAssetsRevision &&
@@ -811,7 +824,8 @@ static void RunNativeSetModelHook(CPed* ped, unsigned int modelId) {
     }
 
     const auto resolved = OrcResolveSkinForPedModel(ped, FindPlayerPed(0), id);
-    const bool selected = resolved.custom || resolved.standard;
+    const bool originalCj = IsOriginalCjSelection(resolved, id);
+    const bool selected = !originalCj && (resolved.custom || resolved.standard);
     auto* baseMi = static_cast<CPedModelInfo*>(CModelInfo::GetModelInfo(id));
     auto current = g_nativeSkinStates.find(ref);
     if (!ped->m_pRwClump && current != g_nativeSkinStates.end()) {
@@ -842,6 +856,8 @@ static void RunNativeSetModelHook(CPed* ped, unsigned int modelId) {
     }
     if (ped->m_nModelIndex != id && ReplacePedClump(ped, id, baseMi, nullptr))
         EraseNativeStateByKey(ref);
+    if (originalCj && g_nativeSkinStates.find(ref) == g_nativeSkinStates.end())
+        OrcReleasePedRandomSkinChoice(ped);
 
     if (resolved.retryNickLookup && ped->m_pRwClump) {
         const PendingNickBinding item{ref, id, ped->m_pRwClump};
@@ -865,6 +881,12 @@ static void ProcessPendingNickBindings(CPlayerPed* localPlayer) {
         const auto resolved = OrcResolveSkinForPed(ped, localPlayer);
         if (!resolved.custom && !resolved.standard)
             continue;
+        if (IsOriginalCjSelection(resolved, item.modelId)) {
+            auto current = g_nativeSkinStates.find(item.ref);
+            if (current == g_nativeSkinStates.end() || RestoreNativeState(item.ref, current->second))
+                OrcReleasePedRandomSkinChoice(ped);
+            continue;
+        }
         auto target = DescribeNativeTarget(resolved);
         if (ApplyNativeSkin(ped, item.ref, item.modelId, CModelInfo::GetModelInfo(item.modelId), resolved, target, true))
             OrcReleasePedRandomSkinChoice(ped);
@@ -909,9 +931,11 @@ bool OrcSkinNativeChangeBaseModel(CPlayerPed* ped, int modelId) {
     if (ref < 0)
         return false;
     auto* baseMi = CModelInfo::GetModelInfo(modelId);
+    bool originalCj = false;
     if (g_enabled && (g_skinModeEnabled || g_skinRandomFromPools)) {
         const auto resolved = OrcResolveSkinForPedModel(ped, ped, modelId);
-        if (resolved.custom || resolved.standard) {
+        originalCj = IsOriginalCjSelection(resolved, modelId);
+        if (!originalCj && (resolved.custom || resolved.standard)) {
             auto target = DescribeNativeTarget(resolved);
             if (ApplyNativeSkin(ped, ref, modelId, baseMi, resolved, target, true))
                 return true;
@@ -920,6 +944,8 @@ bool OrcSkinNativeChangeBaseModel(CPlayerPed* ped, int modelId) {
     if (!ReplacePedClump(ped, modelId, baseMi, nullptr))
         return false;
     EraseNativeStateByKey(ref);
+    if (originalCj)
+        OrcReleasePedRandomSkinChoice(ped);
     return true;
 }
 

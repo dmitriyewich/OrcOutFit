@@ -22,6 +22,7 @@
 #include "CEntity.h"
 #include "RenderWare.h"
 #include "ePedType.h"
+#include "eModelID.h"
 #include "eWeaponType.h"
 #include "game_sa/rw/rphanim.h"
 #include "game_sa/rw/rpskin.h"
@@ -322,6 +323,10 @@ static void EnsurePedDatHookInstalled() {
     g_pedDatHookInstalled = true;
     g_pedModelNameById.clear();
     g_pedModelNameById.resize(1000); // grows on demand
+    // The stock peds.ide uses "null" for CJ. player.dff is in gta3.img;
+    // a real IDE name still takes precedence when LoadPedObject sees one.
+    g_pedModelNameById[MODEL_PLAYER] = "player";
+    OrcLogInfo("ped name cache: model %d fallback DFF=player", MODEL_PLAYER);
     g_pedDatTxdById.clear();
     g_pedDatTxdById.resize(1000); // grows on demand
 

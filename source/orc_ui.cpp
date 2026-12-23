@@ -30,7 +30,8 @@
 #include <vector>
 
 void OrcUiPedSkinListLabel(char* buf, size_t bufChars, const char* dffName, int modelId) {
-    _snprintf_s(buf, bufChars, _TRUNCATE, "%s [%d]", dffName && dffName[0] ? dffName : "?", modelId);
+    const char* format = modelId == MODEL_PLAYER ? OrcText(OrcTextId::CjSkinLabelFormat) : "%s [%d]";
+    _snprintf_s(buf, bufChars, _TRUNCATE, format, dffName && dffName[0] ? dffName : "?", modelId);
 }
 
 static const char* T(OrcTextId id) {
@@ -574,9 +575,9 @@ static int OrcUiFindPedSkinIndexByModelId(const std::vector<std::pair<std::strin
 static bool OrcUiPedSkinMatchesFilter(const std::pair<std::string, int>& skin, const char* filter) {
     if (!filter || !filter[0])
         return true;
-    char idBuf[32];
-    _snprintf_s(idBuf, _TRUNCATE, "%d", skin.second);
-    return OrcUiMatchesAsciiFilter(skin.first, filter) || OrcUiMatchesAsciiFilter(idBuf, filter);
+    char label[192];
+    OrcUiPedSkinListLabel(label, sizeof(label), skin.first.c_str(), skin.second);
+    return OrcUiMatchesAsciiFilter(label, filter);
 }
 
 static void OrcUiFocusSelectedComboRow(bool selected, bool popupAppearing) {
