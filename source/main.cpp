@@ -673,7 +673,7 @@ static float ReadIniFloat(const char* section, const char* key, float fallback, 
     return static_cast<float>(atof(s.c_str()));
 }
 
-int ParseActivationVk(const char* text) {
+static int ParseActivationVk(const char* text) {
     if (!text || !text[0]) return VK_F7;
     if (!lstrcmpiA(text, "F1")) return VK_F1;
     if (!lstrcmpiA(text, "F2")) return VK_F2;
@@ -699,7 +699,7 @@ int ParseActivationVk(const char* text) {
     return VK_F7;
 }
 
-const char* VkToString(int vk) {
+static const char* ActivationVkToIni(int vk) {
     switch (vk) {
     case VK_F1: return "F1";
     case VK_F2: return "F2";
@@ -721,6 +721,39 @@ const char* VkToString(int vk) {
     else
         _snprintf_s(buf, _TRUNCATE, "%02d", vk);
     return buf;
+}
+
+std::string OrcActivationKeyName(int vk) {
+    if (vk >= VK_F1 && vk <= VK_F24)
+        return "F" + std::to_string(vk - VK_F1 + 1);
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+        return std::string(1, static_cast<char>(vk));
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        return "Num " + std::to_string(vk - VK_NUMPAD0);
+    switch (vk) {
+    case VK_MULTIPLY: return "Num *";
+    case VK_ADD: return "Num +";
+    case VK_SUBTRACT: return "Num -";
+    case VK_DECIMAL: return "Num .";
+    case VK_DIVIDE: return "Num /";
+    default: break;
+    }
+
+    const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX);
+    if (scan) {
+        LONG keyData = static_cast<LONG>((scan & 0xFF) << 16);
+        // Some layouts return the numpad scan code for navigation keys without the E0 prefix.
+        if ((scan & 0xFF00) == 0xE000 || (vk >= VK_PRIOR && vk <= VK_DOWN)
+            || vk == VK_INSERT || vk == VK_DELETE || vk == VK_NUMLOCK || vk == VK_SNAPSHOT
+            || vk == VK_RCONTROL || vk == VK_RMENU)
+            keyData |= 1L << 24;
+        wchar_t name[64]{};
+        char utf8[256]{};
+        if (GetKeyNameTextW(keyData, name, static_cast<int>(std::size(name))) > 0
+            && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, utf8, sizeof(utf8), nullptr, nullptr))
+            return utf8;
+    }
+    return "VK " + std::to_string(vk);
 }
 
 void OrcSetToggleCommand(std::string command) {
@@ -955,7 +988,7 @@ static void AddIniFloat(std::vector<OrcIniValue>& values, const char* section, c
 static void AppendMainIniValues(std::vector<OrcIniValue>& values) {
     AddIniInt(values, "Main", "Enabled", g_enabled ? 1 : 0);
     AddIniValue(values, "Main", "Language", OrcLanguageId(g_orcUiLanguage));
-    AddIniValue(values, "Main", "ActivationKey", VkToString(g_activationVk));
+    AddIniValue(values, "Main", "ActivationKey", ActivationVkToIni(g_activationVk));
     AddIniValue(values, "Main", "Command", g_toggleCommand.c_str());
     AddIniInt(values, "Main", "SampAllowActivationKey", g_sampAllowActivationKey ? 1 : 0);
     AddIniInt(values, "Main", "UiAutoScale", g_uiAutoScale ? 1 : 0);

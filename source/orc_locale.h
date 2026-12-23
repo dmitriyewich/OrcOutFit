@@ -86,7 +86,11 @@
     X(ClearWeaponSelection, "Очистить выбор оружия", "Clear weapon selection") \
     X(PluginEnabled, "Плагин включен", "Plugin enabled") \
     X(ToggleKey, "Клавиша меню (SP / опционально SA:MP)", "Toggle key (SP / optional in SA:MP)") \
-    X(ToggleKeyHelp, "Допустимые значения: F1..F12, A..Z, 0..9 или числовой VK-код 1..255. В SA:MP клавиша работает только если включена опция ниже; иначе используйте чат-команду.", "Accepted values: F1..F12, A..Z, 0..9, or numeric VK code 1..255. In SA:MP the key works only when the option below is enabled; otherwise use the chat command.") \
+    X(ToggleKeyHelp, "Нажмите на текущую клавишу, чтобы изменить её. При переключении меню клавиша передаётся и игре. В SA:MP клавиша работает только если включена опция ниже; иначе используйте чат-команду.", "Click the current key to change it. When toggling the menu, the key is also passed to the game. In SA:MP the key works only when the option below is enabled; otherwise use the chat command.") \
+    X(ToggleKeyCaptureTitle, "Назначить клавишу меню", "Set menu key") \
+    X(ToggleKeyCapturePrompt, "Нажмите одну клавишу без модификаторов. Esc — отмена.", "Press a single key without modifiers. Esc cancels.") \
+    X(ToggleKeyReset, "Вернуть F7", "Reset to F7") \
+    X(ToggleKeyCancel, "Отмена", "Cancel") \
     X(ChatCommand, "Команда чата (SA:MP)", "Chat command (SA:MP)") \
     X(SampAllowToggleKey, "SA:MP: также разрешить клавишу меню", "SA:MP: also allow toggle key") \
     X(Features, "Функции", "Features") \

@@ -10,6 +10,7 @@
 
 #include "plugin.h"
 #include "CPlayerPed.h"
+#include "CMenuManager.h"
 #include "CPed.h"
 #include "eEntityType.h"
 
@@ -67,7 +68,7 @@ using SampSendCommandFn = void(__thiscall*)(void*, const char*);
 using GetPlayerPoolFn = void*(__thiscall*)(void*);
 using GetNameByIdFn = const char*(__thiscall*)(void*, unsigned int);
 using IdFindFn = unsigned short(__thiscall*)(void*, const void*);
-using SetCursorModeFn = char*(__thiscall*)(void*, int, bool);
+using SetCursorModeFn = void(__thiscall*)(void*, int, int);
 
 struct RuntimeState {
     HMODULE module = nullptr;
@@ -91,14 +92,40 @@ void ResetOverlayCursorCache() {
     g_nextCursorAttemptMs = 0;
 }
 
+constexpr int kModeNone = 0;
+constexpr int kModeLockCam = 2;
+
+int ReadCursorMode(std::uintptr_t game) {
+    // The field in CGame is unaligned on all supported clients.
+    const auto offset = g_state.version->version == SampVersion::R1 ? 0x55u : 0x61u;
+    int mode;
+    std::memcpy(&mode, reinterpret_cast<const void*>(game + offset), sizeof(mode));
+    return mode;
+}
+
+std::uintptr_t SampObject(std::uint32_t refOffset) {
+    return *reinterpret_cast<const std::uintptr_t*>(g_state.base + refOffset);
+}
+
 bool IsSampUiActive(std::uint32_t refOffset, std::uint32_t flagOffset) {
-    __try {
-        const auto object = *reinterpret_cast<const std::uintptr_t*>(g_state.base + refOffset);
-        return object && *reinterpret_cast<const std::int32_t*>(object + flagOffset) == 1;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const auto object = SampObject(refOffset);
+    return object && *reinterpret_cast<const std::int32_t*>(object + flagOffset) != 0;
+}
+
+// These globals have the same relative layout in the eight supported WndProcs.
+// Call only inside the guarded cursor reads below.
+const char* ActiveSampPanel() {
+    const auto& v = *g_state.version;
+    if (IsSampUiActive(v.chatInputOffset, kChatInputOpenedOffset)) return "chat";
+    if (IsSampUiActive(v.dialogInfoOffset, kDialogActiveOffset)) return "dialog";
+    if (IsSampUiActive(v.scoreboardOffset, 0)) return "scoreboard";
+    if (IsSampUiActive(v.chatInputOffset - 0x1C, 0)) return "textdraw";
+    if (IsSampUiActive(v.chatInputOffset - 0x20, 0)) return "object selection";
+    if (IsSampUiActive(v.chatInputOffset - 0x24, 0x80)
+        || IsSampUiActive(v.scoreboardOffset + 8, 0x24)) return "object editor";
+    const auto spawn = SampObject(v.refGameOffset + 0x80);
+    if (spawn && *reinterpret_cast<const std::uint8_t*>(spawn + 0x13)) return "class selection";
+    return nullptr;
 }
 
 static void TrimSampNameInPlace(char* s) {
@@ -325,57 +352,81 @@ const char* GetVersionName() {
     return g_state.version ? g_state.version->name : "";
 }
 
-void SyncSampOverlayCursor(bool wantUiCursor) {
-    if (!g_state.version || !g_state.base)
-        return;
-    if (IsSampChatOpen() || IsSampDialogActive() || IsSampScoreboardActive()) {
-        ResetOverlayCursorCache();
-        return;
-    }
-
-    constexpr int kModeNone = 0;
-    constexpr int kModeLockCam = 2;
+bool IsSampInputBusy() {
+    if (!g_state.version)
+        return false;
     __try {
-        const auto game = *reinterpret_cast<const std::uintptr_t*>(g_state.base + g_state.version->refGameOffset);
+        const auto game = SampObject(g_state.version->refGameOffset);
+        if (!game || ActiveSampPanel())
+            return true;
+        const int mode = ReadCursorMode(game);
+        return mode != kModeNone && !(mode == kModeLockCam && g_overlayCursorGame == game);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+bool SyncSampOverlayCursor(CursorRequest request) {
+    if (!g_state.version || !g_state.base)
+        return false;
+    __try {
+        const auto game = SampObject(g_state.version->refGameOffset);
         if (!game || (g_overlayCursorGame && g_overlayCursorGame != game))
             ResetOverlayCursorCache();
         if (!game)
-            return;
+            return false;
 
-        // IDA: R1 uses +0x55. R2 and every later supported build use +0x61.
-        int nativeMode = 0;
-        const auto modeOffset = g_state.version->version == SampVersion::R1 ? 0x55u : 0x61u;
-        std::memcpy(&nativeMode, reinterpret_cast<const void*>(game + modeOffset), sizeof(nativeMode));
-        if (nativeMode != kModeLockCam)
-            g_overlayCursorGame = 0;
+        // A server UI can take over our mode without changing its number.
+        // Never send mode 0 on top of it, including on focus loss or shutdown.
+        const char* panel = request == CursorRequest::YieldToPanel ? "external panel" : ActiveSampPanel();
+        const int mode = ReadCursorMode(game);
+        if (panel || (mode != kModeNone && (mode != kModeLockCam || g_overlayCursorGame != game))) {
+            if (g_overlayCursorGame)
+                OrcLogInfo("samp_bridge: overlay yielded to %s mode=%d", panel ? panel : "native cursor", mode);
+            ResetOverlayCursorCache();
+            return false;
+        }
+        if (mode == kModeNone && g_overlayCursorGame)
+            ResetOverlayCursorCache();
 
         const auto setCursorMode = reinterpret_cast<SetCursorModeFn>(
             g_state.base + g_state.version->setCursorModeOffset);
-        if (!wantUiCursor) {
+        if (request == CursorRequest::Release) {
             if (g_overlayCursorGame) {
-                setCursorMode(reinterpret_cast<void*>(game), kModeNone, false);
-                OrcLogInfo("samp_bridge: overlay cursor mode=0 enabled=0");
+                // A zero second argument postpones restoring input by ten native ticks.
+                setCursorMode(reinterpret_cast<void*>(game), kModeNone, 1);
+                // The normal SA:MP update does not run in GTA's front end.
+                // All supported clients place ProcessInputEnabling just before SetCursorMode.
+                if (FrontEndMenuManager.m_bMenuActive) {
+                    using EnableInputFn = int(__thiscall*)(void*);
+                    const auto enableInput = reinterpret_cast<EnableInputFn>(
+                        g_state.base + g_state.version->setCursorModeOffset - 0x120);
+                    enableInput(reinterpret_cast<void*>(game));
+                }
+                OrcLogInfo("samp_bridge: overlay cursor mode=0 pause=%d", FrontEndMenuManager.m_bMenuActive);
             }
             ResetOverlayCursorCache();
-            return;
+            return false;
         }
 
-        const bool refresh = g_overlayCursorGame && g_overlayCursorNeedsRefresh;
-        if (nativeMode != kModeNone && !refresh)
-            return;
+        if (request == CursorRequest::KeepExisting)
+            return g_overlayCursorGame != 0;
+        if (g_overlayCursorGame && !g_overlayCursorNeedsRefresh)
+            return true;
         const auto now = GetTickCount64();
         if (now < g_nextCursorAttemptMs)
-            return;
-
+            return false;
         g_nextCursorAttemptMs = now + 200;
-        setCursorMode(reinterpret_cast<void*>(game), kModeLockCam, true);
-        std::memcpy(&nativeMode, reinterpret_cast<const void*>(game + modeOffset), sizeof(nativeMode));
-        if (nativeMode == kModeLockCam) {
-            g_overlayCursorGame = game;
-            g_overlayCursorNeedsRefresh = false;
-            g_nextCursorAttemptMs = 0;
-            OrcLogInfo("samp_bridge: overlay cursor mode=2 enabled=1 refresh=%d", refresh);
-        }
+        setCursorMode(reinterpret_cast<void*>(game), kModeLockCam, 1);
+        if (ReadCursorMode(game) != kModeLockCam)
+            return false;
+
+        OrcLogInfo("samp_bridge: overlay cursor mode=2 refresh=%d", g_overlayCursorNeedsRefresh);
+        g_overlayCursorGame = game;
+        g_overlayCursorNeedsRefresh = false;
+        g_nextCursorAttemptMs = 0;
+        return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool s_cursorExLogged = false;
@@ -383,23 +434,12 @@ void SyncSampOverlayCursor(bool wantUiCursor) {
             OrcLogError("samp_bridge: SyncSampOverlayCursor SEH ex=0x%08X", GetExceptionCode());
             s_cursorExLogged = true;
         }
+        return false;
     }
 }
 
 void RefreshSampOverlayCursorAfterReset() {
     g_overlayCursorNeedsRefresh = g_overlayCursorGame != 0;
-}
-
-bool IsSampChatOpen() {
-    return g_state.version && IsSampUiActive(g_state.version->chatInputOffset, kChatInputOpenedOffset);
-}
-
-bool IsSampDialogActive() {
-    return g_state.version && IsSampUiActive(g_state.version->dialogInfoOffset, kDialogActiveOffset);
-}
-
-bool IsSampScoreboardActive() {
-    return g_state.version && IsSampUiActive(g_state.version->scoreboardOffset, 0);
 }
 
 void Shutdown() {

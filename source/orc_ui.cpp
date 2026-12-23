@@ -264,35 +264,56 @@ static bool UiInputText(const char* id, const char* label, char* buffer, size_t 
     return changed;
 }
 
-static void UiHelpMarker(const char* tooltip) {
-    ImGui::TextDisabled("(?)");
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-        if (ImGui::BeginTooltip()) {
+static bool UiActivationKey() {
+    const std::string popup = std::string(T(OrcTextId::ToggleKeyCaptureTitle)) + "###activation_key_capture";
+    float controlW = 0.0f;
+    if (OrcUiBeginControlRowEx("actkey", T(OrcTextId::ToggleKey), &controlW)) {
+        const std::string keyLabel = OrcActivationKeyName(g_activationVk);
+        const bool clicked = ImGui::Button(keyLabel.c_str(), ImVec2(controlW, 0.0f));
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && ImGui::BeginTooltip()) {
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
-            ImGui::TextUnformatted(tooltip);
+            ImGui::TextUnformatted(T(OrcTextId::ToggleKeyHelp));
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }
+        OrcUiEndControlRow();
+        if (clicked && overlay::BeginActivationKeyCapture())
+            ImGui::OpenPopup(popup.c_str());
     }
-}
 
-static bool UiInputTextWithHelp(const char* id, const char* label, const char* tooltip, char* buffer, size_t bufferSize,
-    int& activeFrame, ImGuiInputTextFlags flags = 0) {
-    float controlW = 0.0f;
-    if (!OrcUiBeginControlRowEx(id, label, &controlW))
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(popup.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        overlay::CancelActivationKeyCapture();
         return false;
+    }
 
-    const char* marker = "(?)";
-    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
-    const float markerW = ImGui::CalcTextSize(marker).x;
-    const float inputW = std::max(1.0f, controlW - spacing - markerW);
-    ImGui::SetNextItemWidth(inputW);
-    const bool changed = ImGui::InputText("##value", buffer, bufferSize, flags);
-    activeFrame = ImGui::IsItemActive() ? ImGui::GetFrameCount() : -1;
-    ImGui::SameLine(0.0f, spacing);
-    UiHelpMarker(tooltip);
-    OrcUiEndControlRow();
-    return changed;
+    int nextVk = 0;
+    if (overlay::IsActivationKeyCaptureActive()) {
+        nextVk = overlay::TakeCapturedActivationKey();
+        if (!nextVk) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + OrcUiScaled(280.0f));
+            ImGui::TextUnformatted(T(OrcTextId::ToggleKeyCapturePrompt));
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button(T(OrcTextId::ToggleKeyReset)))
+                nextVk = VK_F7;
+            ImGui::SameLine();
+            if (ImGui::Button(T(OrcTextId::ToggleKeyCancel)))
+                overlay::CancelActivationKeyCapture();
+        }
+    }
+    if (nextVk || !overlay::IsActivationKeyCaptureActive()) {
+        overlay::CancelActivationKeyCapture();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+
+    if (!nextVk || nextVk == g_activationVk)
+        return false;
+    OrcLogInfo("ui: activation key changed vk=%d -> %d", g_activationVk, nextVk);
+    g_activationVk = nextVk;
+    RefreshActivationRouting();
+    return true;
 }
 
 static bool UiInputTextWithHint(const char* id, const char* label, const char* hint, char* buffer, size_t bufferSize, ImGuiInputTextFlags flags = 0) {
@@ -1552,18 +1573,9 @@ void OrcUiDraw() {
 
             ImGui::Separator();
             ImGui::TextUnformatted(T(OrcTextId::Activation));
-            static char actKeyBuf[32] = {};
-            static int actKeyActiveFrame = -1;
-            const int previousFrame = ImGui::GetFrameCount() - 1;
-            if (actKeyActiveFrame != previousFrame)
-                _snprintf_s(actKeyBuf, _TRUNCATE, "%s", VkToString(g_activationVk));
-            if (UiInputTextWithHelp("actkey", T(OrcTextId::ToggleKey), T(OrcTextId::ToggleKeyHelp), actKeyBuf,
-                    sizeof(actKeyBuf), actKeyActiveFrame, ImGuiInputTextFlags_CharsNoBlank)) {
-                g_activationVk = ParseActivationVk(actKeyBuf);
-                RefreshActivationRouting();
-                mainChanged = true;
-            }
+            mainChanged |= UiActivationKey();
 
+            const int previousFrame = ImGui::GetFrameCount() - 1;
             static char cmdBuf[96] = {};
             static int cmdActiveFrame = -1;
             if (cmdActiveFrame != previousFrame)

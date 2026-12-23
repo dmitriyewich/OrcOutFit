@@ -423,11 +423,11 @@ void OrcWeaponsUiDrawWeaponsTab() {
 
             if (samp_bridge::IsSampBuildKnown()) {
                 if (g_sampAllowActivationKey)
-                    OrcUiTextDisabledWrapped(OrcFormat(OrcTextId::ToggleCommandAndKeyFormat, g_toggleCommand.c_str(), VkToString(g_activationVk)).c_str());
+                    OrcUiTextDisabledWrapped(OrcFormat(OrcTextId::ToggleCommandAndKeyFormat, g_toggleCommand.c_str(), OrcActivationKeyName(g_activationVk).c_str()).c_str());
                 else
                     ImGui::TextWrapped("%s", OrcFormat(OrcTextId::ToggleChatFormat, g_toggleCommand.c_str()).c_str());
             } else {
-                OrcUiTextDisabledWrapped(OrcFormat(OrcTextId::ToggleKeyFormat, VkToString(g_activationVk)).c_str());
+                OrcUiTextDisabledWrapped(OrcFormat(OrcTextId::ToggleKeyFormat, OrcActivationKeyName(g_activationVk).c_str()).c_str());
                 if (samp_bridge::IsSampPresent())
                     OrcUiTextDisabledWrapped(WT(OrcTextId::UnsupportedSampSpMode));
             }

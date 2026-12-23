@@ -4,8 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
-// GTA SA 1.0 US SP cursor lock. The first three sites distinguish our writes
-// from SA:MP and external menus that may rewrite only the thunk's opcode.
+// GTA SA 1.0 US. Suppress centering at the Idle call site only. Leave the
+// shared 0x6194A0 jump intact for GTA menus and other cursor users.
 class OrcCursorPatches {
 public:
     using Bytes = std::array<std::uint8_t, 5>;
@@ -19,7 +19,7 @@ public:
         {0x541DF5, 5, {0xE8, 0x46, 0xF3, 0xFE, 0xFF}, {0x90, 0x0F, 0x1F, 0x40, 0x00}},
         {0x53F417, 5, {0xE8, 0xB4, 0x7A, 0x20, 0x00}, {0x90, 0x0F, 0x1F, 0x40, 0x00}},
         {0x53F41F, 4, {0x85, 0xC0, 0x0F, 0x8C},       {0x31, 0xC0, 0x0F, 0x84}},
-        {0x6194A0, 5, {0xE9, 0x4B, 0xBF, 0x12, 0x00}, {0xC3, 0x4B, 0xBF, 0x12, 0x00}},
+        {0x53E9F1, 5, {0xE8, 0xAA, 0xAA, 0x0D, 0x00}, {0x90, 0x0F, 0x1F, 0x40, 0x00}},
     }};
     enum class AcquireResult { Acquired, Unavailable, WriteFailed };
     struct ReleaseResult {
@@ -35,6 +35,11 @@ public:
         for (std::size_t i = 0; i < Sites.size(); ++i) {
             const Site& site = Sites[i];
             const auto bytes = ReadSite(read, site);
+            // Windowed Mode and SilentPatch may already suppress this call.
+            if (site.address == 0x53E9F1 && bytes.valid && bytes.values == kDisabledCall) {
+                states_[i].original = kDisabledCall;
+                continue;
+            }
             if (!bytes.valid || (bytes.values != site.original
                 && (site.address != 0x53F417 || !validMouseCall(site.address, bytes.values)))) {
                 return AcquireResult::Unavailable;
@@ -44,6 +49,8 @@ public:
         for (std::size_t i = 0; i < Sites.size(); ++i) {
             const Site& site = Sites[i];
             State& state = states_[i];
+            if (state.original == kDisabledCall)
+                continue;
             const auto written = replace(site.address, state.original, site.locked, site.size);
             state.current = state.original;
             for (std::size_t j = 0; j < written; ++j)
@@ -63,12 +70,9 @@ public:
             if (!state.owned)
                 continue;
             const Site& site = Sites[i];
-            const bool sharedRet = i == Sites.size() - 1;
             const auto bytes = ReadSite(read, site);
             if (!bytes.valid) {
                 result.pending = true;
-                if (sharedRet)
-                    return result;
                 continue;
             }
             if (bytes.values != state.current) {
@@ -76,27 +80,11 @@ public:
                 state.owned = false;
                 continue;
             }
-            // The shared RET has no unique encoding. The three live lock sites
-            // must corroborate our write before we can restore this opcode.
-            if (sharedRet) {
-                const auto signature = ReadLockSignature(read);
-                if (signature == LockSignature::Unreadable) {
-                    result.pending = true;
-                    return result;
-                }
-                if (signature == LockSignature::Changed) {
-                    result.changedByOther = true;
-                    state.owned = false;
-                    continue;
-                }
-            }
             const auto written = replace(site.address, state.current, state.original, site.size);
             for (std::size_t j = 0; j < written; ++j)
                 state.current[j] = state.original[j];
             state.owned = state.current != state.original;
             result.pending |= state.owned;
-            if (sharedRet && state.owned)
-                return result;
         }
         return result;
     }
@@ -110,19 +98,7 @@ public:
     }
 
 private:
-    enum class LockSignature { Matches, Changed, Unreadable };
-
-    template<typename Read>
-    LockSignature ReadLockSignature(Read read) const {
-        for (std::size_t i = 0; i + 1 < Sites.size(); ++i) {
-            const auto bytes = ReadSite(read, Sites[i]);
-            if (!bytes.valid)
-                return LockSignature::Unreadable;
-            if (!states_[i].owned || bytes.values != Sites[i].locked)
-                return LockSignature::Changed;
-        }
-        return LockSignature::Matches;
-    }
+    static constexpr Bytes kDisabledCall{0x90, 0x90, 0x90, 0x90, 0x90};
 
     struct State {
         Bytes original{};

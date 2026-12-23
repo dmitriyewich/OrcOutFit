@@ -261,5 +261,4 @@ bool OrcWeaponUiLivePreviewMatchesPedWeaponsIni(CPed* ped);
 /// Сброс предпросмотра объектов и оружия при закрытии меню.
 void OrcClearUiLivePreview();
 /// Детальный лог, почему пресет held не активен (throttled внутри).
-const char* VkToString(int vk);
-int ParseActivationVk(const char* text);
+std::string OrcActivationKeyName(int vk);
