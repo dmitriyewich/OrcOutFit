@@ -497,7 +497,7 @@ static int ClampTextureRemapRandomMode(int mode) {
 
 static std::string TextureRemapSequentialOwnerKey(CPed* ped) {
     const int ref = OrcSafeGetPedRef(ped);
-    if (ref > 0)
+    if (ref >= 0)
         return "r:" + std::to_string(ref);
     return "p:" + std::to_string(reinterpret_cast<uintptr_t>(ped));
 }
@@ -581,7 +581,7 @@ static bool TextureRemapPedPointerAlive(uintptr_t pedPtr) {
 static bool TextureRemapOwnerIsDead(const char* ownerKey) {
     if (ownerKey[0] == 'r' && ownerKey[1] == ':') {
         const int ref = std::atoi(ownerKey + 2);
-        return ref > 0 && !OrcSafeGetPed(ref);
+        return ref >= 0 && !OrcSafeGetPed(ref);
     }
     if (ownerKey[0] == 'p' && ownerKey[1] == ':') {
         const uintptr_t ptr = static_cast<uintptr_t>(_strtoui64(ownerKey + 2, nullptr, 10));
@@ -1188,7 +1188,7 @@ static bool TextureRemapTopologyMatches(const PedTextureRemapState& state) {
 
 static uint64_t TextureRemapPedKey(CPed* ped) {
     const int ref = OrcSafeGetPedRef(ped);
-    if (ref > 0)
+    if (ref >= 0)
         return static_cast<unsigned int>(ref);
     if (!ped)
         return 0;
@@ -1206,9 +1206,7 @@ static PedTextureRemapState* EnsureTextureRemapState(
     if (!ped || !clump)
         return nullptr;
     const uint64_t pedKey = TextureRemapPedKey(ped);
-    if (!pedKey)
-        return nullptr;
-
+    // ped was checked above; the numeric key 0 is a valid pool reference.
     const int modelId = ped->m_nModelIndex;
     RwTexDictionary* dict = GetTxdDictionaryByIndex(txdIndex);
     PedTextureRemapCache& cache = g_pedTextureRemaps[pedKey];
@@ -1604,6 +1602,8 @@ void OrcTextureRemapOnGameProcess() {
 }
 
 void OrcTextureRemapOnPedSetModel(CPed* ped, int) {
+    if (!ped)
+        return;
     const auto cached = g_pedTextureRemaps.find(TextureRemapPedKey(ped));
     if (cached == g_pedTextureRemaps.end())
         return;

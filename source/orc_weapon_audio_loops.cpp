@@ -80,7 +80,7 @@ struct OrcManagedSound {
     const OrcSoundEvent* event = nullptr;
     CAEAudioEntity* owner = nullptr;
     CPed* ped = nullptr;
-    int pedRef = 0;
+    int pedRef = kOrcInvalidPedRef;
     ALuint source = 0;
     ALuint buffer = 0;
     ALuint cuttingBuffer = 0;
@@ -91,7 +91,7 @@ struct OrcManagedSound {
 };
 
 struct OrcMinigunLoop {
-    int pedRef = 0;
+    int pedRef = kOrcInvalidPedRef;
     const WeaponReplacementAsset* asset = nullptr;
     ALuint source = 0;
     bool spin = false;
@@ -100,6 +100,17 @@ struct OrcMinigunLoop {
 
 static std::unordered_map<CAESound*, OrcManagedSound> g_managedSounds;
 static std::unordered_map<CPed*, OrcMinigunLoop> g_minigunLoops;
+
+bool OrcWeaponAudioManagedBufferInUse(ALuint buffer) {
+    if (!buffer) return false;
+    for (const auto& entry : g_managedSounds) {
+        const auto& sound = entry.second;
+        // A paused or cutting/idle transition can retain a buffer without an AL source.
+        if (sound.buffer == buffer || sound.cuttingBuffer == buffer || sound.playingBuffer == buffer)
+            return true;
+    }
+    return false;
+}
 
 static uintptr_t OrcCallTarget(uintptr_t site) {
     if (patch::GetUChar(site) != 0xE8)
@@ -169,7 +180,7 @@ static bool OrcSoundStillAlive(const CAESound& sound, const OrcManagedSound& man
 }
 
 static bool OrcPedStillEquipped(CPed* ped, int pedRef, eWeaponType weapon) {
-    if (pedRef <= 0 || OrcSafeGetPed(pedRef) != ped)
+    if (pedRef < 0 || OrcSafeGetPed(pedRef) != ped)
         return false;
     const auto slot = ped->m_nSelectedWepSlot;
     return slot < 13 && ped->m_aWeapons[slot].m_eWeaponType == weapon;

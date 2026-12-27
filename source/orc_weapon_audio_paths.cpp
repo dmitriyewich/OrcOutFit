@@ -60,10 +60,10 @@ CPed* OrcWeaponAudioValidatePedCandidate(CPed* ped, const char* source) {
             return nullptr;
 
         const int ref = OrcSafeGetPedRef(ped);
-        if (ref <= 0)
+        if (ref < 0)
             return nullptr;
 
-        return CPools::GetPed(ref) == ped ? ped : nullptr;
+        return OrcSafeGetPed(ref) == ped ? ped : nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         OrcLogInfoThrottled(917,
             4000u,

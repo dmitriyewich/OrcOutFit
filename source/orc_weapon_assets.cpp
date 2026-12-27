@@ -11,6 +11,7 @@
 #include "eWeaponType.h"
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cctype>
 #include <cstdint>
@@ -65,8 +66,10 @@ static std::string MakeWeaponReplacementKey(const std::string& weaponLower, cons
 static int PedRefFromRandomChoiceKey(const std::string& choiceKey) {
     const size_t sep = choiceKey.find('|');
     if (sep == std::string::npos || sep == 0)
-        return 0;
-    return std::atoi(choiceKey.substr(0, sep).c_str());
+        return kOrcInvalidPedRef;
+    int ref = kOrcInvalidPedRef;
+    const auto parsed = std::from_chars(choiceKey.data(), choiceKey.data() + sep, ref);
+    return parsed.ec == std::errc{} && parsed.ptr == choiceKey.data() + sep ? ref : kOrcInvalidPedRef;
 }
 
 static void EraseSequentialChoiceKeyFromStates(
@@ -91,7 +94,7 @@ static void PruneRandomChoicesForDeadPeds(
     std::unordered_map<std::string, OrcRandomNoRepeatPickState>& noRepeatStates) {
     for (auto it = choices.begin(); it != choices.end();) {
         const int pedRef = PedRefFromRandomChoiceKey(it->first);
-        if (pedRef > 0 && !OrcSafeGetPed(pedRef)) {
+        if (pedRef >= 0 && !OrcSafeGetPed(pedRef)) {
             EraseSequentialChoiceKeyFromStates(sequentialStates, it->first);
             ReleaseNoRepeatChoiceKeyFromStates(noRepeatStates, choices, it->first, true);
             it = choices.erase(it);
@@ -971,8 +974,8 @@ static void OrcApplyWeaponRemapCatalogToRwObject(CPed* ped,
     if (!g_enabled || !g_weaponTexturesEnabled || !ped || !object || !cat || cat->slots.empty())
         return;
 
-    const int pedRef = CPools::GetPedRef(ped);
-    if (pedRef <= 0)
+    const int pedRef = OrcSafeGetPedRef(ped);
+    if (pedRef < 0)
         return;
 
     WeaponStockRemapApplyCtx ctx;
@@ -1162,7 +1165,7 @@ static int PopWeaponTextureRandomChoice(const std::string& mapKey, const std::ve
 
 static int PickStickyWeaponTextureChoice(CPed* ped, const std::string& mapKey, const std::vector<int>& pool) {
     const int pedRef = OrcSafeGetPedRef(ped);
-    if (pedRef <= 0)
+    if (pedRef < 0)
         return PopWeaponTextureRandomChoice(mapKey, pool);
 
     const std::string choiceKey = std::to_string(pedRef) + "|" + mapKey;
@@ -1552,7 +1555,7 @@ static int PickStickyWeaponReplacementChoice(CPed* ped,
     if (!ped || sourcePool.empty())
         return -2;
     const int pedRef = OrcSafeGetPedRef(ped);
-    if (pedRef <= 0)
+    if (pedRef < 0)
         return PopWeaponReplacementRandomChoice(bagPoolKey, sourcePool);
     const std::string choiceKey = std::to_string(pedRef) + "|" + stickySuffix;
     auto chosen = g_weaponReplacementRandomChoiceByPed.find(choiceKey);
@@ -1641,7 +1644,7 @@ static WeaponReplacementAsset* PickUsableWeaponReplacement(CPed* ped, const std:
         if (choseVanilla || EnsureWeaponReplacementAssetLoaded(*asset)) {
             if (!g_weaponReplacementRerollAvoidChoiceByPed.empty()) {
                 const int pedRef = OrcSafeGetPedRef(ped);
-                if (pedRef > 0)
+                if (pedRef >= 0)
                     g_weaponReplacementRerollAvoidChoiceByPed.erase(std::to_string(pedRef) + "|" + stickySuffix);
             }
             return asset;
@@ -1735,8 +1738,8 @@ std::string OrcResolveUsableWeaponReplacementKeyForPed(CPed* ped, int wt, bool a
 bool OrcPinWeaponReplacementChoiceForPed(CPed* ped, int wt, const std::string& replacementKey) {
     if (!ped || wt <= 0 || replacementKey.empty())
         return false;
-    const int pedRef = CPools::GetPedRef(ped);
-    if (pedRef <= 0)
+    const int pedRef = OrcSafeGetPedRef(ped);
+    if (pedRef < 0)
         return false;
     const auto& weaponNames = WeaponLookupNamesLower(wt);
     if (weaponNames.empty())
@@ -1796,8 +1799,8 @@ void OrcWeaponAssetsShutdown() {
 bool OrcWeaponReplacementIsStickyVanillaChoice(CPed* ped, int wt) {
     if (!g_weaponReplacementRandomIncludeVanilla || !ped || wt <= 0)
         return false;
-    const int pedRef = CPools::GetPedRef(ped);
-    if (pedRef <= 0)
+    const int pedRef = OrcSafeGetPedRef(ped);
+    if (pedRef < 0)
         return false;
     const auto& weaponNames = WeaponLookupNamesLower(wt);
     if (weaponNames.empty())

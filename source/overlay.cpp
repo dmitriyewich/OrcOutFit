@@ -1251,6 +1251,8 @@ bool CreateAndEnableHook(void* target, void* detour, Fn* original, const char* l
 bool InstallGraphicsHooks() {
     if (g_hooksInstalled.load())
         return true;
+    if (g_shutdownRequested.load())
+        return false;
 
     MH_STATUS mh = MH_Initialize();
     if (mh != MH_OK && mh != MH_ERROR_ALREADY_INITIALIZED) {
@@ -1273,6 +1275,11 @@ bool InstallGraphicsHooks() {
         dummyWindow = nullptr;
         dummyClassRegistered = false;
     };
+
+    if (g_shutdownRequested.load()) {
+        cleanupDummy();
+        return false;
+    }
 
     void** vtable = *reinterpret_cast<void***>(dummyDevice);
     if (!vtable) {
@@ -1306,6 +1313,16 @@ bool InstallGraphicsHooks() {
         g_presentTarget = nullptr;
     }
 
+    // A Reset-only detour is not a usable overlay. Never leave one behind when
+    // both render hooks fail: the next attempt would lose its trampoline.
+    if (!anyRenderHook) {
+        g_resetTarget = nullptr;
+        g_originalReset = nullptr;
+        cleanupDummy();
+        OrcLogError("overlay: no D3D9 render hook installed");
+        return false;
+    }
+
     wchar_t resetModulePath[MAX_PATH] = {};
     const bool skipResetHook = IsAddressInModuleNamed(g_resetTarget, L"apphelp.dll", resetModulePath, MAX_PATH);
     if (skipResetHook) {
@@ -1321,11 +1338,6 @@ bool InstallGraphicsHooks() {
     }
 
     cleanupDummy();
-
-    if (!anyRenderHook) {
-        OrcLogError("overlay: no D3D9 render hook installed");
-        return false;
-    }
 
     g_hooksInstalled.store(true);
     OrcLogInfo(
@@ -1741,8 +1753,21 @@ void Shutdown() {
     g_shutdownRequested.store(true);
 
     if (g_initThread) {
-        if (GetCurrentThreadId() != GetThreadId(g_initThread))
-            WaitForSingleObject(g_initThread, 5000);
+        // The installer owns hook targets/trampolines until it exits. Do not
+        // clear them while it is still running, even if D3D initialization stalls.
+        if (GetCurrentThreadId() == GetThreadId(g_initThread)) {
+            OrcLogError("overlay: shutdown requested from installer thread; deferred");
+            return;
+        }
+        DWORD wait = WaitForSingleObject(g_initThread, 5000);
+        if (wait == WAIT_TIMEOUT) {
+            OrcLogError("overlay: waiting for installer to finish before cleanup");
+            wait = WaitForSingleObject(g_initThread, INFINITE);
+        }
+        if (wait != WAIT_OBJECT_0) {
+            OrcLogError("overlay: installer wait failed gle=%lu; skipping unsafe cleanup", GetLastError());
+            return;
+        }
         CloseHandle(g_initThread);
         g_initThread = nullptr;
     }

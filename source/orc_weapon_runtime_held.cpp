@@ -527,7 +527,7 @@ void __fastcall AddWeaponModel(CPed* ped, void*, int modelId) {
     g_addWeaponModel(ped, modelId);
     if (!OrcIsRuntimeShuttingDown()) {
         const int ref = OrcSafeGetPedRef(ped);
-        if (ref > 0)
+        if (ref >= 0)
             RegisterStock(ped, ref);
     }
 }
@@ -714,7 +714,7 @@ void OrcPrepareHeldWeaponBeforeRender(CPed* ped) {
     if (!ped || !g_enabled)
         return;
     const int ref = OrcSafeGetPedRef(ped);
-    if (ref <= 0)
+    if (ref < 0)
         return;
     HeldWeapon* held = RegisterStock(ped, ref);
     if (held)

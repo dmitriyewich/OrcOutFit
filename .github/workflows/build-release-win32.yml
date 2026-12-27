@@ -24,6 +24,45 @@ permissions:
   contents: read
 
 jobs:
+  runtime_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run portable runtime policy tests
+        run: |
+          g++ -std=c++17 -pthread -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I source tests/runtime_policy_tests.cpp -o /tmp/orc-tests
+          /tmp/orc-tests
+
+  debug:
+    # Release packaging must remain a single-file ZIP of Release only.
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+      - name: Build static OpenAL Soft (Debug Win32)
+        shell: pwsh
+        env:
+          ORC_OPENAL_TOOLSET: v143
+        run: .\.github\scripts\build-openal-soft.ps1 -Configuration Debug
+      - name: Build plugin-sdk Plugin_d.lib
+        shell: pwsh
+        run: |
+          $env:PLUGIN_SDK_DIR = (Resolve-Path 'source/external/plugin-sdk').Path
+          & "$env:PLUGIN_SDK_DIR/tools/premake/premake5.exe" vs2022 "--file=$env:PLUGIN_SDK_DIR/tools/premake/premake5.lua"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msbuild source/external/plugin-sdk/plugin_sa/Plugin_SA.vcxproj /t:Build "/p:Configuration=zDebug;Platform=Win32;PlatformToolset=v143"
+      - name: Build Debug Win32
+        shell: pwsh
+        run: msbuild OrcOutFit.sln /t:Build "/p:Configuration=Debug;Platform=x86;PlatformToolset=v143" /p:OrcOpenAlSkipPreBuild=true
+
   build:
     runs-on: windows-latest
     outputs:
@@ -77,7 +116,7 @@ jobs:
 
   publish_release:
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, debug, runtime_tests]
     runs-on: ubuntu-latest
     permissions:
       actions: read

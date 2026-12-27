@@ -54,7 +54,7 @@ HMODULE g_arizonaCore = nullptr;
 ULONGLONG g_nextArizonaProbe = 0;
 
 struct MinigunShot {
-    int pedRef = 0;
+    int pedRef = kOrcInvalidPedRef;
     const WeaponReplacementAsset* asset = nullptr;
     DWORD tick = 0;
 };
@@ -205,7 +205,7 @@ static bool OrcTryCustomWeaponFire(const OrcWeaponAudioStemContext& ctx, eWeapon
 
 static bool OrcTryMinigunOneShot(const OrcWeaponAudioStemContext& ctx) {
     const int ref = OrcSafeGetPedRef(ctx.ped);
-    if (ref <= 0)
+    if (ref < 0)
         return OrcTryCustomWeaponFire(ctx, WEAPONTYPE_MINIGUN);
 
     // GTA's pool reference holds the slot index above its 8-bit generation.
@@ -593,6 +593,7 @@ void OrcWeaponAudioOnGameProcess() {
 
     OrcWeaponAudioPruneEphemeralSources();
     OrcWeaponAudioLoopsOnGameProcess();
+    OrcWeaponAudioPumpDecodedBuffers();
 }
 
 void OrcWeaponAudioShutdown() {

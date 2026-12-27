@@ -3,6 +3,7 @@
 #include "orc_types.h"
 #include "orc_log.h"
 #include "orc_ini.h"
+#include "orc_ped_ref.h"
 
 #include <array>
 #include <string>
@@ -13,10 +14,10 @@
 class CPed;
 class CPlayerPed;
 
-/// `CPools::GetPedRef` с проверкой null и SEH на освобождённый ped (SA:MP / audio).
+/// Verified live pool reference, or kOrcInvalidPedRef.
 int OrcSafeGetPedRef(CPed* ped);
 CPed* OrcSafeGetPed(int pedRef);
-// For pool references where zero is valid. Compare the result with the expected ped.
+// Live-reference lookup (zero is valid; free-slot references are rejected).
 CPed* OrcGetLivePedAtRef(int pedRef);
 bool OrcIsRuntimeShuttingDown();
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "orc_weapon_assets.h"
+#include "orc_ped_ref.h"
 #include "orc_weapon_audio_types.h"
 
 #include <cstdint>
@@ -27,23 +28,24 @@ struct OrcWeaponAudioStemContext {
 
 struct OrcWeaponAudioSourceSlot {
     ALuint source = 0;
-    int pendingPedRef = 0;
+    int pendingPedRef = kOrcInvalidPedRef;
     uint32_t dueTime = 0;
     float maxDist = 0.0f;
     float gain = 0.0f;
     bool world = false;
+    ALuint buffer = 0;
 };
 
 bool OrcWeaponAudioCanPlayCustom();
 
 extern std::vector<OrcWeaponAudioSourceSlot> g_ephemeralSources;
 extern std::mutex g_ephemeralMutex;
-extern std::unordered_map<std::string, ALuint> g_bufferByPath;
-extern std::mutex g_bufferMutex;
 
 ALuint OrcGetOrCreateBufferForPath(const std::string& path);
 
 void OrcWeaponAudioClearBufferCache();
+void OrcWeaponAudioPumpDecodedBuffers();
+bool OrcWeaponAudioManagedBufferInUse(ALuint buffer);
 bool OrcWeaponAudioStartLoopSource(ALuint buffer, const OrcWeaponAudioPlayParams& params, CPed* ped, ALuint& inOutSource);
 void OrcWeaponAudioStopLoopSource(ALuint& inOutSource);
 bool OrcWeaponAudioIsLoopSourcePlaying(ALuint source);

@@ -29,6 +29,8 @@
 #include "orc_log.h"
 #include "orc_weapon_audio_config.h"
 #include "orc_weapon_audio_decode.h"
+#include "orc_weapon_audio_decode_queue.h"
+#include "orc_weapon_audio_cache_policy.h"
 #include "orc_weapon_audio_internal.h"
 
 static ALCdevice* g_alcDevice = nullptr;
@@ -58,8 +60,17 @@ static std::unordered_map<ALuint, OrcLoopSource> g_loopSources;
 
 std::vector<OrcWeaponAudioSourceSlot> g_ephemeralSources;
 std::mutex g_ephemeralMutex;
-std::unordered_map<std::string, ALuint> g_bufferByPath;
-std::mutex g_bufferMutex;
+struct OrcCachedAudioBuffer {
+    ALuint id = 0;
+    std::size_t bytes = 0;
+    ULONGLONG lastUse = 0;
+    ULONGLONG retryAfter = 0; // 0 means permanent failure until rescan if id == 0.
+};
+static std::unordered_map<std::string, OrcCachedAudioBuffer> g_bufferByPath;
+static std::mutex g_bufferMutex;
+static std::size_t g_bufferBytes = 0;
+static bool g_bufferResetPending = false;
+static OrcAudioDecodeQueue g_decodeQueue(&OrcAudioDecodeFile);
 
 static bool g_efxSupported = false;
 static bool g_efxReady = false;
@@ -171,49 +182,100 @@ static bool OrcWeaponAudioGenOneSource(ALuint& outSrc) {
     return true;
 }
 
-ALuint OrcGetOrCreateBufferForPath(const std::string& path) {
-    if (path.empty() || !OrcWeaponAudioMakeContextCurrent())
-        return 0;
+// The game thread is the only consumer of OpenAL handles. Eviction is performed
+// exclusively by the frame pump, never between resolving and playing a sample.
+static bool OrcAudioBufferInUse(ALuint buffer) {
+    if (!buffer) return false;
+    for (const auto& entry : g_loopSources)
+        if (entry.second.buffer == buffer) return true;
+    for (const auto& slot : g_ephemeralSources)
+        if (slot.buffer == buffer) return true;
+    return OrcWeaponAudioManagedBufferInUse(buffer);
+}
 
-    std::lock_guard<std::mutex> lock(g_bufferMutex);
-    const auto it = g_bufferByPath.find(path);
-    if (it != g_bufferByPath.end())
-        return it->second;
-
-    OrcAudioPcm pcm;
-    std::string decErr;
-    if (!OrcAudioDecodeFile(path.c_str(), pcm, &decErr) || pcm.samples.empty() || pcm.sampleRate == 0 ||
-        pcm.samples.size() > std::numeric_limits<ALsizei>::max() / sizeof(float) ||
-        pcm.sampleRate > static_cast<unsigned>(std::numeric_limits<ALsizei>::max())) {
-        g_bufferByPath.emplace(path, 0);
-        OrcLogError("weapon audio: decode failed %s (%s)", path.c_str(), decErr.c_str());
-        return 0;
+static bool OrcMakeAudioCacheRoom(std::size_t incoming) {
+    if (incoming > kOrcAudioBufferMaxBytes) return false;
+    while (!OrcAudioCacheHasRoom(g_bufferBytes, g_bufferByPath.size(), incoming)) {
+        auto oldest = OrcOldestUnpinnedAudioBuffer(g_bufferByPath.begin(), g_bufferByPath.end(),
+            OrcAudioBufferInUse);
+        if (oldest == g_bufferByPath.end()) return false;
+        if (oldest->second.id) {
+            alGetError();
+            alDeleteBuffers(1, &oldest->second.id);
+            if (alGetError() != AL_NO_ERROR) return false;
+        }
+        g_bufferBytes -= oldest->second.bytes;
+        g_bufferByPath.erase(oldest);
     }
+    return true;
+}
 
+ALuint OrcGetOrCreateBufferForPath(const std::string& path) {
+    if (path.empty() || !OrcWeaponAudioMakeContextCurrent()) return 0;
+    std::lock_guard<std::mutex> lock(g_bufferMutex);
+    if (g_bufferResetPending) return 0;
+    const ULONGLONG now = GetTickCount64();
+    const auto it = g_bufferByPath.find(path);
+    if (it != g_bufferByPath.end()) {
+        it->second.lastUse = now;
+        if (it->second.id || it->second.retryAfter == 0 || now < it->second.retryAfter)
+            return it->second.id;
+        g_bufferByPath.erase(it);
+    }
+    g_decodeQueue.Enqueue(path);
+    return 0; // Preserve native GTA audio while decoding or waiting for memory.
+}
+
+void OrcWeaponAudioPumpDecodedBuffers() {
+    if (!OrcWeaponAudioMakeContextCurrent()) return;
+    if (g_bufferResetPending) OrcWeaponAudioClearBufferCache();
+    // Same lock order as ClearBufferCache. At most one upload per frame.
+    std::lock_guard<std::mutex> sourcesLock(g_ephemeralMutex);
+    std::lock_guard<std::mutex> bufferLock(g_bufferMutex);
+    OrcAudioDecodeQueue::Result result;
+    if (!g_decodeQueue.TryPop(result) || g_bufferByPath.find(result.path) != g_bufferByPath.end())
+        return;
+    const ULONGLONG now = GetTickCount64();
+    auto rememberFailure = [&](ULONGLONG retryAfter) {
+        if (OrcMakeAudioCacheRoom(0))
+            g_bufferByPath.emplace(result.path, OrcCachedAudioBuffer{0, 0, now, retryAfter});
+    };
+    if (!result.ok || result.pcm.samples.empty() || result.pcm.sampleRate == 0 ||
+        result.pcm.samples.size() > std::numeric_limits<ALsizei>::max() / sizeof(float) ||
+        result.pcm.sampleRate > static_cast<unsigned>(std::numeric_limits<ALsizei>::max())) {
+        rememberFailure(0);
+        OrcLogError("weapon audio: decode failed %s (%s)", result.path.c_str(), result.error.c_str());
+        return;
+    }
+    const auto bytes = result.pcm.samples.size() * sizeof(float);
+    if (!OrcMakeAudioCacheRoom(bytes)) {
+        rememberFailure(now + 2000);
+        OrcLogInfoThrottled(410, 2000, "weapon audio: cache full (active buffers pinned)");
+        return;
+    }
     alGetError();
     ALuint buf = 0;
     alGenBuffers(1, &buf);
     const ALenum genError = alGetError();
     if (genError != AL_NO_ERROR || !buf) {
-        if (buf && alIsBuffer(buf))
-            alDeleteBuffers(1, &buf);
+        if (buf && alIsBuffer(buf)) alDeleteBuffers(1, &buf);
+        rememberFailure(now + 2000);
         OrcLogInfoThrottled(410, 2000, "weapon audio: alGenBuffers err=0x%X", static_cast<unsigned>(genError));
-        return 0;
+        return;
     }
-
-    const ALsizei bytes = static_cast<ALsizei>(pcm.samples.size() * sizeof(float));
-    alBufferData(buf, AL_FORMAT_MONO_FLOAT32, pcm.samples.data(), bytes, static_cast<ALsizei>(pcm.sampleRate));
+    alBufferData(buf, AL_FORMAT_MONO_FLOAT32, result.pcm.samples.data(), static_cast<ALsizei>(bytes),
+        static_cast<ALsizei>(result.pcm.sampleRate));
     const ALenum uploadError = alGetError();
     if (uploadError != AL_NO_ERROR) {
         alDeleteBuffers(1, &buf);
-        if (uploadError != AL_OUT_OF_MEMORY)
-            g_bufferByPath.emplace(path, 0);
-        OrcLogError("weapon audio: alBufferData err=0x%X path=%s", static_cast<unsigned>(uploadError), path.c_str());
-        return 0;
+        rememberFailure(uploadError == AL_OUT_OF_MEMORY ? now + 2000 : 0);
+        OrcLogError("weapon audio: alBufferData err=0x%X path=%s", static_cast<unsigned>(uploadError), result.path.c_str());
+        return;
     }
-    g_bufferByPath.emplace(path, buf);
-    OrcLogInfo("weapon audio: OpenAL sample uploaded path=%s frames=%zu rate=%u", path.c_str(), pcm.samples.size(), pcm.sampleRate);
-    return buf;
+    g_bufferByPath.emplace(result.path, OrcCachedAudioBuffer{buf, bytes, now, 0});
+    g_bufferBytes += bytes;
+    OrcLogInfo("weapon audio: OpenAL sample uploaded path=%s frames=%zu rate=%u", result.path.c_str(),
+        result.pcm.samples.size(), result.pcm.sampleRate);
 }
 
 static void OrcWeaponAudioSyncListener() {
@@ -414,8 +476,12 @@ void OrcWeaponAudioSyncLoopSourceWorldPos(ALuint& source, CPed* ped, float gain)
 }
 
 void OrcWeaponAudioClearBufferCache() {
-    if (!OrcWeaponAudioMakeContextCurrent())
+    g_decodeQueue.Invalidate();
+    if (!OrcWeaponAudioMakeContextCurrent()) {
+        std::lock_guard<std::mutex> lock(g_bufferMutex);
+        g_bufferResetPending = !g_bufferByPath.empty();
         return;
+    }
 
     for (const auto& entry : g_loopSources)
         alDeleteSources(1, &entry.first);
@@ -428,13 +494,16 @@ void OrcWeaponAudioClearBufferCache() {
 
     std::lock_guard<std::mutex> bufferLock(g_bufferMutex);
     for (const auto& entry : g_bufferByPath) {
-        if (entry.second)
-            alDeleteBuffers(1, &entry.second);
+        if (entry.second.id)
+            alDeleteBuffers(1, &entry.second.id);
     }
     g_bufferByPath.clear();
+    g_bufferBytes = 0;
+    g_bufferResetPending = false;
 }
 
 void OrcWeaponAudioOpenAlShutdown() {
+    g_decodeQueue.Shutdown();
     if (g_alcContext) {
         if (OrcWeaponAudioMakeContextCurrent()) {
             OrcWeaponAudioClearBufferCache();
@@ -447,6 +516,16 @@ void OrcWeaponAudioOpenAlShutdown() {
     if (g_alcDevice) {
         alcCloseDevice(g_alcDevice);
         g_alcDevice = nullptr;
+    }
+    // Destroying the context releases all AL handles even if MakeCurrent failed.
+    g_loopSources.clear();
+    {
+        std::lock_guard<std::mutex> sourcesLock(g_ephemeralMutex);
+        g_ephemeralSources.clear();
+        std::lock_guard<std::mutex> bufferLock(g_bufferMutex);
+        g_bufferByPath.clear();
+        g_bufferBytes = 0;
+        g_bufferResetPending = false;
     }
     g_deviceConnected = false;
     g_nextDeviceOpen = 0;
@@ -466,7 +545,7 @@ void OrcWeaponAudioPruneEphemeralSources() {
     std::lock_guard<std::mutex> lock(g_ephemeralMutex);
     const uint32_t now = CTimer::m_snTimeInMilliseconds;
     const auto newEnd = std::remove_if(g_ephemeralSources.begin(), g_ephemeralSources.end(), [now](auto& slot) {
-        if (slot.pendingPedRef != 0) {
+        if (slot.pendingPedRef >= 0) {
             // Compare in GTA's clock domain, including wraparound.
             if (now - slot.dueTime >= 0x80000000u)
                 return false;
@@ -482,7 +561,7 @@ void OrcWeaponAudioPruneEphemeralSources() {
                 alSourcef(slot.source, AL_GAIN, slot.gain);
             }
             alSourcePlay(slot.source);
-            slot.pendingPedRef = 0;
+            slot.pendingPedRef = kOrcInvalidPedRef;
             const ALenum error = alGetError();
             if (error == AL_NO_ERROR && OrcWeaponAudioConfirmDeviceConnected())
                 return false;
@@ -502,14 +581,14 @@ void OrcWeaponAudioPruneEphemeralSources() {
 }
 
 bool OrcWeaponAudioPlayBuffer(ALuint buffer, const OrcWeaponAudioPlayParams& params, CPed* ped, uint32_t delayMs) {
-    const int pedRef = delayMs ? OrcSafeGetPedRef(ped) : 0;
-    if (delayMs && (pedRef <= 0 || delayMs >= 0x80000000u))
+    const int pedRef = delayMs ? OrcSafeGetPedRef(ped) : kOrcInvalidPedRef;
+    if (delayMs && (pedRef < 0 || delayMs >= 0x80000000u))
         return false;
     ALuint src = 0;
     if (!OrcWeaponAudioStartSource(buffer, params, ped, false, src, delayMs == 0))
         return false;
     std::lock_guard<std::mutex> lock(g_ephemeralMutex);
     g_ephemeralSources.push_back({src, pedRef, CTimer::m_snTimeInMilliseconds + delayMs, params.att.maxDist, params.gain,
-        params.spatial == OrcWeaponSpatial::WorldAtPed});
+        params.spatial == OrcWeaponSpatial::WorldAtPed, buffer});
     return true;
 }

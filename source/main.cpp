@@ -53,6 +53,7 @@
 #include "orc_ini_cache.h"
 #include "orc_ini_held.h"
 #include "orc_weapon_preset_async.h"
+#include "orc_skin_ini_path_cache.h"
 #include "orc_locale.h"
 #include "orc_ui.h"
 #include "orc_weapons_ui.h"
@@ -1256,7 +1257,7 @@ struct WeaponSkinPresetState {
 };
 
 static std::unordered_map<std::string, WeaponSkinPresetState> g_weaponSkinPresets;
-static std::unordered_map<std::string, std::string> g_weaponSkinIniPaths;
+static std::unordered_map<std::string, OrcWeaponSkinIniPathState> g_weaponSkinIniPaths;
 static constexpr DWORD kWeaponSkinIniMtimePollIntervalMs = 750u;
 
 /// Выбранный в UI `Weapons\<picker>.ini` тот же файл, что и у ped (`lookup` / сырой DFF), даже при рассинхроне строк
@@ -1361,8 +1362,8 @@ bool ResolveWeaponsIniForSkinDff(const char* skinDffName, char* outPath, size_t 
         return false;
 
     const std::string key = OrcToLowerAscii(skinDffName);
-    auto [entry, inserted] = g_weaponSkinIniPaths.try_emplace(key);
-    if (inserted) {
+    auto& cached = g_weaponSkinIniPaths[key];
+    const auto& resolved = cached.Resolve(GetTickCount(), kWeaponSkinIniMtimePollIntervalMs, [&]() -> std::string {
         const std::string filename = std::string(skinDffName) + ".ini";
         const std::string path = OrcJoinPath(g_gameWeaponsDir, filename);
         WIN32_FIND_DATAA data{};
@@ -1370,15 +1371,16 @@ bool ResolveWeaponsIniForSkinDff(const char* skinDffName, char* outPath, size_t 
         if (found != INVALID_HANDLE_VALUE) {
             FindClose(found);
             if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _stricmp(data.cFileName, filename.c_str()) == 0)
-                entry->second = OrcJoinPath(g_gameWeaponsDir, data.cFileName);
+                return OrcJoinPath(g_gameWeaponsDir, data.cFileName);
         } else {
             const DWORD error = GetLastError();
             if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
                 OrcLogError("weapon skin preset: cannot resolve %s (error %lu)", path.c_str(), error);
             }
         }
-    }
-    return !entry->second.empty() && _snprintf_s(outPath, outPathChars, _TRUNCATE, "%s", entry->second.c_str()) >= 0;
+        return {};
+    });
+    return !resolved.empty() && _snprintf_s(outPath, outPathChars, _TRUNCATE, "%s", resolved.c_str()) >= 0;
 }
 
 bool ResolveWeaponsPresetIniForPed(CPed* ped, char* outPath, size_t outPathChars, std::string* outKeyLower) {
@@ -1989,8 +1991,8 @@ static void SyncWeaponBodyCaches(CPlayerPed* player,
     const unsigned syncSerial = NextBodyCacheSyncSerial();
     g_weaponBodyCacheSyncPhase = "remoteInit";
     for (CPed* ped : nearbyPeds) {
-        const int pedRef = CPools::GetPedRef(ped);
-        if (pedRef <= 0)
+        const int pedRef = OrcSafeGetPedRef(ped);
+        if (pedRef < 0)
             continue;
         PedWeaponCache& cache = g_otherPedsRendered[pedRef];
         cache.lastSyncSerial = syncSerial;
@@ -2127,30 +2129,27 @@ static void RenderAttachmentScene(CPlayerPed* player,
 
 int OrcSafeGetPedRef(CPed* ped) {
     if (!ped || g_orcRuntimeShuttingDown || !CPools::ms_pPedPool)
-        return 0;
+        return kOrcInvalidPedRef;
     __try {
-        return CPools::GetPedRef(ped);
+        const int ref = CPools::GetPedRef(ped);
+        return OrcGetLivePedAtRef(ref) == ped ? ref : kOrcInvalidPedRef;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+        return kOrcInvalidPedRef;
     }
 }
 
 CPed* OrcSafeGetPed(int pedRef) {
-    if (pedRef <= 0 || g_orcRuntimeShuttingDown || !CPools::ms_pPedPool)
-        return nullptr;
-    __try {
-        return CPools::GetPed(pedRef);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    return OrcGetLivePedAtRef(pedRef);
 }
 
 CPed* OrcGetLivePedAtRef(int pedRef) {
     auto* pool = CPools::ms_pPedPool;
     // CPool encodes a free slot in the high bit of the reference's low byte.
-    if (g_orcRuntimeShuttingDown || !pool || !pool->m_pObjects || !pool->m_byteMap || pedRef < 0 || (pedRef & 0x80))
+    if (g_orcRuntimeShuttingDown || !pool || !OrcPedRefMayBeLive(pedRef))
         return nullptr;
     __try {
+        if (!pool->m_pObjects || !pool->m_byteMap)
+            return nullptr;
         // The first pool slot may also have generation zero after the counter wraps.
         return pool->GetAtRef(pedRef);
     } __except (EXCEPTION_EXECUTE_HANDLER) {

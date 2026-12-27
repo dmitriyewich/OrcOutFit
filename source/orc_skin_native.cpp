@@ -41,7 +41,7 @@ enum class NativeSkinTargetKind : unsigned char {
 
 struct PedNativeSkinState {
     CPed* ped = nullptr;
-    int pedRef = 0;
+    int pedRef = kOrcInvalidPedRef;
     int baseModelId = -1;
     NativeSkinTargetKind targetKind = NativeSkinTargetKind::Custom;
     int standardModelId = -1;

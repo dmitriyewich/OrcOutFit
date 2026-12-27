@@ -26,7 +26,7 @@ constexpr unsigned kAttachmentBits = KindBit(OrcPedAssetKind::HeldWeapon) |
 
 struct AttachmentCapture {
     const CPed* ped = nullptr;
-    int pedRef = 0;
+    int pedRef = kOrcInvalidPedRef;
     unsigned wantedKinds = 0;
     unsigned requestedFrame = 0;
     unsigned drawnFrame = 0;

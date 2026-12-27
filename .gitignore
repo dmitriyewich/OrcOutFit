@@ -1,6 +1,7 @@
 # Build artifacts
 build/
-tests/
+tests/*
+!tests/runtime_policy_tests.cpp
 bin/
 obj/
 Debug/
