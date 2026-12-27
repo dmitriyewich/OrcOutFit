@@ -265,18 +265,21 @@ static RpClump* CreatePedInstance(CBaseModelInfo* baseMi, RwObject* replacement,
     if (replacement)
         baseMi->m_pRwObject = replacement;
     __try {
-        if (spawn) {
-            g_CPedSetModelIndex_Orig(spawn, modelId);
-            instance = spawn->m_pRwClump;
-        } else {
-            instance = reinterpret_cast<RpClump*>(baseMi->CreateInstance());
+        __try {
+            if (spawn) {
+                g_CPedSetModelIndex_Orig(spawn, modelId);
+                instance = spawn->m_pRwClump;
+            } else {
+                instance = reinterpret_cast<RpClump*>(baseMi->CreateInstance());
+            }
+        } __finally {
+            if (replacement)
+                baseMi->m_pRwObject = original;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         OrcLogError("native skin: create instance SEH ex=0x%08X base=%d spawn=%p",
             GetExceptionCode(), modelId, spawn);
     }
-    if (replacement)
-        baseMi->m_pRwObject = original;
     return instance;
 }
 
@@ -421,7 +424,8 @@ static bool ReplacePedClump(CPed* ped, int modelId, CBaseModelInfo* baseMi, RwOb
 }
 
 static TxdDef* GetTxdDefByIndex(int txdIndex) {
-    if (txdIndex < 0 || !CTxdStore::ms_pTxdPool || !CTxdStore::ms_pTxdPool->m_pObjects)
+    if (txdIndex < 0 || !CTxdStore::ms_pTxdPool || !CTxdStore::ms_pTxdPool->m_pObjects
+        || !CTxdStore::ms_pTxdPool->m_byteMap)
         return nullptr;
     if (txdIndex >= CTxdStore::ms_pTxdPool->m_nSize)
         return nullptr;
@@ -680,7 +684,7 @@ static bool RestoreNativeState(int ref, PedNativeSkinState& state) {
         EraseNativeStateByKey(ref);
         return true;
     }
-    if (state.failed || !TickElapsed(state.retryAfterMs))
+    if (state.failed || !TickElapsed(state.retryAfterMs) || IsBaseModelChangeUnsafe(ped))
         return false;
 
     CBaseModelInfo* baseMi = CModelInfo::GetModelInfo(state.baseModelId);
@@ -767,7 +771,7 @@ static void UpdateNativePed(CPed* ped, CPlayerPed* localPlayer) {
         return;
 
     auto current = g_nativeSkinStates.find(ref);
-    if (!ped->m_pRwClump)
+    if (!ped->m_pRwClump || IsBaseModelChangeUnsafe(ped))
         return;
 
     if (!g_skinModeEnabled &&
@@ -878,6 +882,11 @@ static void ProcessPendingNickBindings(CPlayerPed* localPlayer) {
         CPed* ped = OrcGetLivePedAtRef(item.ref);
         if (!ped || ped == localPlayer || ped->m_nModelIndex != item.modelId || ped->m_pRwClump != item.clump)
             continue;
+        if (IsBaseModelChangeUnsafe(ped)) {
+            // Keep the unresolved binding until a pose swap can be done safely.
+            g_pendingNickBindings.push_back(item);
+            continue;
+        }
         const auto resolved = OrcResolveSkinForPed(ped, localPlayer);
         if (!resolved.custom && !resolved.standard)
             continue;
@@ -921,7 +930,7 @@ bool OrcSkinNativeIsPedModelChangeUnsafe(CPed* ped) {
 }
 
 bool OrcSkinNativeChangeBaseModel(CPlayerPed* ped, int modelId) {
-    if (!ped || !OrcIsValidStandardSkinModel(modelId))
+    if (!ped || !OrcIsValidStandardSkinModel(modelId) || IsBaseModelChangeUnsafe(ped))
         return false;
     if (!ped->m_pRwClump) {
         ped->SetModelIndex(modelId);

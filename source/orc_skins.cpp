@@ -303,7 +303,7 @@ static void EnsureCustomSkinNickLookup() {
 
 void OrcReleasePrivateTxdSlot(int txdSlot) {
     auto* pool = CTxdStore::ms_pTxdPool;
-    if (!pool || txdSlot < 0 || txdSlot >= pool->m_nSize)
+    if (!pool || !pool->m_pObjects || !pool->m_byteMap || txdSlot < 0 || txdSlot >= pool->m_nSize)
         return;
     const TxdDef* txd = pool->GetAt(txdSlot);
     if (!txd || !txd->m_wRefsCount)
@@ -341,10 +341,12 @@ void OrcSkinsPruneUnusedAssets() {
     const uint32_t customIdleMs = g_skinTxdPoolFull ? 1000 : 30000;
     g_skinTxdPoolFull = false;
     auto* pool = CTxdStore::ms_pTxdPool;
-    if (pool) {
+    if (pool && pool->m_pObjects && pool->m_byteMap) {
         for (auto it = g_loadedCustomSkins.begin(); it != g_loadedCustomSkins.end();) {
             auto* skin = *it++;
             if (now - skin->lastUseAt < customIdleMs)
+                continue;
+            if (skin->txdSlot < 0 || skin->txdSlot >= pool->m_nSize)
                 continue;
             const auto* txd = pool->GetAt(skin->txdSlot);
             // Native clones own a separate ref to the private dictionary.
@@ -455,7 +457,7 @@ bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s) {
         return fail("TXD missing", s.dffPath.c_str());
 
     auto* pool = CTxdStore::ms_pTxdPool;
-    if (!pool)
+    if (!pool || !pool->m_pObjects || !pool->m_byteMap)
         return false;
     // The stock AddTxdSlot dereferences its allocation when the pool is full.
     if (!pool->GetNoOfFreeSpaces()) {
@@ -856,8 +858,13 @@ static void PreserveRandomSkinSelections(std::unordered_map<int, SkinRandomPool>
 
         SkinRandomPool& pool = next->second;
         if (state.variant >= 0) {
-            const SkinRandomPool& previous = g_skinRandomPools.at(state.modelId);
-            const std::string& name = previous.variants[static_cast<size_t>(state.variant)].name;
+            const auto previous = g_skinRandomPools.find(state.modelId);
+            if (previous == g_skinRandomPools.end()
+                || static_cast<std::size_t>(state.variant) >= previous->second.variants.size()) {
+                it = g_pedRandomSkinIdx.erase(it);
+                continue;
+            }
+            const std::string& name = previous->second.variants[static_cast<size_t>(state.variant)].name;
             const auto match = std::find_if(pool.variants.begin(), pool.variants.end(), [&](const CustomSkinCfg& variant) {
                 return _stricmp(variant.name.c_str(), name.c_str()) == 0;
             });
@@ -914,6 +921,7 @@ static bool DiscoverRandomSkinPools() {
 bool OrcRescanRandomSkinPools() {
     if (!DiscoverRandomSkinPools())
         return false;
+    OrcSkinNativeOnSkinAssetsReleased();
     OrcTextureRemapInvalidateStates();
     OrcTextureRemapRefreshAdditionalTxds();
     return true;

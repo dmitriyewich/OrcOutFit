@@ -657,7 +657,7 @@ static bool EnsureCustomModelLoaded(CustomObjectCfg& o) {
     if (!OrcFileExistsA(o.dffPath.c_str())) return fail("DFF missing");
     if (!OrcFileExistsA(o.txdPath.c_str())) return fail("TXD missing");
     auto* pool = CTxdStore::ms_pTxdPool;
-    if (!pool || !pool->GetNoOfFreeSpaces()) {
+    if (!pool || !pool->m_pObjects || !pool->m_byteMap || !pool->GetNoOfFreeSpaces()) {
         g_objectTxdPoolFull = true;
         return fail("TXD pool full or not ready");
     }

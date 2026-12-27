@@ -490,7 +490,8 @@ std::string GetFontsDirectory() {
         return path;
 
     char windowsDir[MAX_PATH] = {};
-    if (GetWindowsDirectoryA(windowsDir, MAX_PATH) > 0)
+    const UINT length = GetWindowsDirectoryA(windowsDir, MAX_PATH);
+    if (length > 0 && length < MAX_PATH)
         return JoinPath(windowsDir, "Fonts");
 
     return {};
@@ -502,7 +503,8 @@ std::string GetUserFontsDirectory() {
         return JoinPath(JoinPath(path, "Microsoft"), "Windows\\Fonts");
 
     char localAppData[MAX_PATH] = {};
-    if (GetEnvironmentVariableA("LOCALAPPDATA", localAppData, MAX_PATH) > 0)
+    const DWORD length = GetEnvironmentVariableA("LOCALAPPDATA", localAppData, MAX_PATH);
+    if (length > 0 && length < MAX_PATH)
         return JoinPath(JoinPath(localAppData, "Microsoft"), "Windows\\Fonts");
 
     return {};
@@ -1012,8 +1014,10 @@ bool TryGetModuleForAddress(const void* address, HMODULE* outModule, wchar_t* ou
 
     if (outModule)
         *outModule = module;
-    if (outPath && outPathCapacity > 0)
+    if (outPath && outPathCapacity > 0) {
         GetModuleFileNameW(module, outPath, outPathCapacity);
+        outPath[outPathCapacity - 1] = L'\0';
+    }
     return true;
 }
 
@@ -1076,6 +1080,12 @@ void TraceD3DDevices(const char* event, IDirect3DDevice9* detourDevice = nullptr
         TraceD3DDeviceSlots("detour", detourDevice);
 }
 
+bool IsProcessWindow(HWND hwnd) {
+    DWORD pid = 0;
+    return hwnd && IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, &pid)
+        && pid == GetCurrentProcessId();
+}
+
 HWND ReadGtaWindowHandle() {
     HWND hwnd = nullptr;
     SIZE_T bytesRead = 0;
@@ -1087,14 +1097,14 @@ HWND ReadGtaWindowHandle() {
             &bytesRead) || bytesRead != sizeof(hwnd)) {
         return nullptr;
     }
-    return IsWindow(hwnd) ? hwnd : nullptr;
+    return IsProcessWindow(hwnd) ? hwnd : nullptr;
 }
 
 HWND ResolveGameWindow(IDirect3DDevice9* device) {
-    if (g_hwnd && IsWindow(g_hwnd))
+    if (IsProcessWindow(g_hwnd))
         return g_hwnd;
 
-    if (RsGlobal.ps && RsGlobal.ps->window && IsWindow(RsGlobal.ps->window))
+    if (RsGlobal.ps && IsProcessWindow(RsGlobal.ps->window))
         return RsGlobal.ps->window;
 
     if (HWND gtaWindow = ReadGtaWindowHandle())
@@ -1102,17 +1112,13 @@ HWND ResolveGameWindow(IDirect3DDevice9* device) {
 
     if (device) {
         D3DDEVICE_CREATION_PARAMETERS params = {};
-        if (SUCCEEDED(device->GetCreationParameters(&params)) && IsWindow(params.hFocusWindow))
+        if (SUCCEEDED(device->GetCreationParameters(&params)) && IsProcessWindow(params.hFocusWindow))
             return params.hFocusWindow;
     }
 
     HWND foreground = GetForegroundWindow();
-    if (foreground && IsWindow(foreground)) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(foreground, &pid);
-        if (pid == GetCurrentProcessId())
-            return foreground;
-    }
+    if (IsProcessWindow(foreground))
+        return foreground;
 
     return nullptr;
 }
@@ -1505,46 +1511,49 @@ void RenderImGuiFrame(IDirect3DDevice9* device) {
 
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
-    if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
+    if (!std::isfinite(io.DisplaySize.x) || !std::isfinite(io.DisplaySize.y)
+        || io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
         return;
     ApplyOrcOutfitStyle(io.DisplaySize);
 
     IDirect3DStateBlock9* stateBlock = nullptr;
     IDirect3DVertexDeclaration9* vertexDecl = nullptr;
     IDirect3DVertexShader9* vertexShader = nullptr;
+    bool stateCaptured = false;
+    bool declarationCaptured = false;
+    bool shaderCaptured = false;
 
-    if (SUCCEEDED(device->CreateStateBlock(D3DSBT_ALL, &stateBlock)) && stateBlock)
-        stateBlock->Capture();
-    device->GetVertexDeclaration(&vertexDecl);
-    device->GetVertexShader(&vertexShader);
+    // SEH in a custom UI callback must not leak COM references or leave the
+    // game's renderer in ImGui state. A null original shader is valid state.
+    __try {
+        if (SUCCEEDED(device->CreateStateBlock(D3DSBT_ALL, &stateBlock)) && stateBlock)
+            stateCaptured = SUCCEEDED(stateBlock->Capture());
+        declarationCaptured = SUCCEEDED(device->GetVertexDeclaration(&vertexDecl));
+        shaderCaptured = SUCCEEDED(device->GetVertexShader(&vertexShader));
 
-    if (wantCursor) {
-        POINT pt = {};
-        if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt))
-            io.AddMousePosEvent(static_cast<float>(pt.x), static_cast<float>(pt.y));
+        if (wantCursor) {
+            POINT pt = {};
+            if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt))
+                io.AddMousePosEvent(static_cast<float>(pt.x), static_cast<float>(pt.y));
+        }
+
+        ImGui::SetNextFrameWantCaptureMouse(wantCursor);
+        ImGui::NewFrame();
+        if (g_drawFn)
+            g_drawFn();
+        ImGui::EndFrame();
+        ImGui::Render();
+        ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     }
-
-    ImGui::SetNextFrameWantCaptureMouse(wantCursor);
-    ImGui::NewFrame();
-
-    if (g_drawFn)
-        g_drawFn();
-
-    ImGui::EndFrame();
-    ImGui::Render();
-    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
-
-    if (vertexShader) {
-        device->SetVertexShader(vertexShader);
-        vertexShader->Release();
-    }
-    if (vertexDecl) {
-        device->SetVertexDeclaration(vertexDecl);
-        vertexDecl->Release();
-    }
-    if (stateBlock) {
-        stateBlock->Apply();
-        stateBlock->Release();
+    __finally {
+        if (stateBlock) {
+            if (stateCaptured) stateBlock->Apply();
+            stateBlock->Release();
+        }
+        if (shaderCaptured) device->SetVertexShader(vertexShader);
+        if (declarationCaptured) device->SetVertexDeclaration(vertexDecl);
+        if (vertexShader) vertexShader->Release();
+        if (vertexDecl) vertexDecl->Release();
     }
 }
 

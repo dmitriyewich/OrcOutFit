@@ -224,7 +224,8 @@ static std::unordered_map<std::string, std::vector<TextureRemapNickBinding>> g_t
 
 static TxdDef* GetTxdDefByIndex(int txdIndex) {
     auto* pool = CTxdStore::ms_pTxdPool;
-    return pool && txdIndex >= 0 && txdIndex < pool->m_nSize ? pool->GetAt(txdIndex) : nullptr;
+    return pool && pool->m_pObjects && pool->m_byteMap && txdIndex >= 0 && txdIndex < pool->m_nSize
+        ? pool->GetAt(txdIndex) : nullptr;
 }
 
 static RwTexDictionary* GetTxdDictionaryByIndex(int txdIndex) {

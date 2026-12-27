@@ -38,10 +38,15 @@ bool ReadImageHeaders(HMODULE module, IMAGE_NT_HEADERS32*& ntHeaders) {
     auto* base = reinterpret_cast<std::uint8_t*>(module);
     __try {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE
+            || dos->e_lfanew < static_cast<LONG>(sizeof(*dos)) || dos->e_lfanew > 0x100000)
             return false;
         auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC
+            || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386
+            || nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER32)
+            || nt->FileHeader.NumberOfSections == 0 || nt->FileHeader.NumberOfSections > 96
+            || nt->OptionalHeader.SizeOfHeaders > nt->OptionalHeader.SizeOfImage)
             return false;
         ntHeaders = nt;
         return true;
@@ -56,54 +61,72 @@ std::uint32_t* FindSilentPatchBindingStorage(HMODULE module) {
         return nullptr;
 
     auto* base = reinterpret_cast<std::uint8_t*>(module);
-    const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
-    std::uint32_t* match = nullptr;
-    unsigned matches = 0u;
-    const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
-    for (unsigned sectionIndex = 0; sectionIndex < nt->FileHeader.NumberOfSections; ++sectionIndex, ++section) {
-        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
-            continue;
-        const std::size_t sectionStart = section->VirtualAddress;
-        const std::size_t sectionSize = section->Misc.VirtualSize;
-        if (sectionStart >= imageSize || sectionSize < kBindingLoadPatternSize)
-            continue;
-        const std::size_t scanSize = (sectionSize < imageSize - sectionStart) ? sectionSize : imageSize - sectionStart;
-        const auto* code = base + sectionStart;
-        for (std::size_t offset = 0; offset + kBindingLoadPatternSize <= scanSize; ++offset) {
-            if (!MatchesBindingLoad(code + offset))
+    __try {
+        const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+        const std::size_t headerSize = nt->OptionalHeader.SizeOfHeaders;
+        const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+        const auto sectionOffset = reinterpret_cast<std::uintptr_t>(section) - reinterpret_cast<std::uintptr_t>(base);
+        if (sectionOffset >= headerSize || nt->FileHeader.NumberOfSections >
+            (headerSize - sectionOffset) / sizeof(*section))
+            return nullptr;
+
+        std::uint32_t* match = nullptr;
+        unsigned matches = 0u;
+        for (unsigned sectionIndex = 0; sectionIndex < nt->FileHeader.NumberOfSections; ++sectionIndex, ++section) {
+            if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
                 continue;
-            std::uint32_t storageAddress = 0u;
-            std::memcpy(&storageAddress, code + offset + 1u, sizeof(storageAddress));
-            if (storageAddress < reinterpret_cast<std::uintptr_t>(base) ||
-                storageAddress + sizeof(std::uint32_t) > reinterpret_cast<std::uintptr_t>(base) + imageSize)
+            const std::size_t sectionStart = section->VirtualAddress;
+            const std::size_t sectionSize = section->Misc.VirtualSize;
+            if (sectionStart >= imageSize || sectionSize < kBindingLoadPatternSize)
                 continue;
-            auto* candidate = reinterpret_cast<std::uint32_t*>(storageAddress);
-            MEMORY_BASIC_INFORMATION page{};
-            if (VirtualQuery(candidate, &page, sizeof(page)) != sizeof(page) || page.State != MEM_COMMIT)
-                continue;
-            if ((page.Protect & PAGE_GUARD) != 0)
-                continue;
-            const DWORD writableProtection = page.Protect & 0xFFu;
-            if (writableProtection != PAGE_READWRITE && writableProtection != PAGE_WRITECOPY &&
-                writableProtection != PAGE_EXECUTE_READWRITE && writableProtection != PAGE_EXECUTE_WRITECOPY)
-                continue;
-            match = candidate;
-            ++matches;
+            const std::size_t scanSize = (sectionSize < imageSize - sectionStart) ? sectionSize : imageSize - sectionStart;
+            if (scanSize < kBindingLoadPatternSize) continue;
+            const auto* code = base + sectionStart;
+            for (std::size_t offset = 0; offset <= scanSize - kBindingLoadPatternSize; ++offset) {
+                if (!MatchesBindingLoad(code + offset))
+                    continue;
+                std::uint32_t storageAddress = 0u;
+                std::memcpy(&storageAddress, code + offset + 1u, sizeof(storageAddress));
+                const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
+                if (storageAddress < baseAddress || storageAddress % alignof(std::uint32_t) != 0
+                    || storageAddress - baseAddress >= imageSize
+                    || sizeof(storageAddress) > imageSize - (storageAddress - baseAddress))
+                    continue;
+                auto* candidate = reinterpret_cast<std::uint32_t*>(storageAddress);
+                MEMORY_BASIC_INFORMATION page{};
+                if (VirtualQuery(candidate, &page, sizeof(page)) != sizeof(page) || page.State != MEM_COMMIT
+                    || page.AllocationBase != module || (page.Protect & PAGE_GUARD) != 0)
+                    continue;
+                const auto pageOffset = storageAddress - reinterpret_cast<std::uintptr_t>(page.BaseAddress);
+                if (pageOffset >= page.RegionSize || sizeof(storageAddress) > page.RegionSize - pageOffset)
+                    continue;
+                const DWORD writableProtection = page.Protect & 0xFFu;
+                if (writableProtection != PAGE_READWRITE && writableProtection != PAGE_WRITECOPY &&
+                    writableProtection != PAGE_EXECUTE_READWRITE && writableProtection != PAGE_EXECUTE_WRITECOPY)
+                    continue;
+                match = candidate;
+                if (++matches > 1u) return nullptr; // Require an unambiguous binding.
+            }
         }
+        return matches == 1u ? match : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
     }
-    return matches == 1u ? match : nullptr;
 }
 
 bool StabilizeSilentPatchBinding(std::uint32_t* bindingStorage) {
-    DWORD oldProtect = 0u;
-    if (!VirtualProtect(bindingStorage, sizeof(*bindingStorage), PAGE_READWRITE, &oldProtect))
-        return false;
+    // FindSilentPatchBindingStorage already required writable, aligned storage.
+    // Use CAS rather than replacing a binding that another mod changed since the scan.
     const auto stableOperandAddress = reinterpret_cast<std::uintptr_t>(&g_stableFrontEndOperand);
     static_assert(sizeof(stableOperandAddress) == sizeof(*bindingStorage), "OrcOutFit targets x86 only");
-    InterlockedExchange(reinterpret_cast<volatile LONG*>(bindingStorage), static_cast<LONG>(stableOperandAddress));
-    DWORD ignored = 0u;
-    VirtualProtect(bindingStorage, sizeof(*bindingStorage), oldProtect, &ignored);
-    return true;
+    __try {
+        const auto previous = static_cast<std::uint32_t>(InterlockedCompareExchange(
+            reinterpret_cast<volatile LONG*>(bindingStorage), static_cast<LONG>(stableOperandAddress),
+            static_cast<LONG>(kOrcGtaFrontEndOperandAddress)));
+        return previous == kOrcGtaFrontEndOperandAddress || previous == stableOperandAddress;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 } // namespace
@@ -148,7 +171,13 @@ bool OrcSilentPatchCompatPoll() {
         return g_state == CompatState::Polling;
     }
 
-    const std::uint32_t operandAddress = *bindingStorage;
+    std::uint32_t operandAddress = 0;
+    __try {
+        operandAddress = *bindingStorage;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_state = CompatState::Failed;
+        return false;
+    }
     switch (OrcSelectSilentPatchFrontEndBindingAction(gtaOpcode, operandAddress)) {
     case OrcSilentPatchFrontEndBindingAction::None:
         if (operandAddress != kOrcGtaFrontEndOperandAddress || g_pollCount >= kMaxStartupPolls)
@@ -164,8 +193,7 @@ bool OrcSilentPatchCompatPoll() {
 
     if (!StabilizeSilentPatchBinding(bindingStorage)) {
         g_state = CompatState::Failed;
-        OrcLogError("SilentPatch cursor compatibility: failed to stabilize frontend binding (win32=%lu)",
-            static_cast<unsigned long>(GetLastError()));
+        OrcLogError("SilentPatch cursor compatibility: frontend binding changed or became inaccessible");
         return false;
     }
 
