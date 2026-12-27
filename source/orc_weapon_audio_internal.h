@@ -36,6 +36,7 @@ struct OrcWeaponAudioSourceSlot {
     ALuint buffer = 0;
 };
 
+bool OrcWeaponAudioIsGameThread();
 bool OrcWeaponAudioCanPlayCustom();
 
 extern std::vector<OrcWeaponAudioSourceSlot> g_ephemeralSources;

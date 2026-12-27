@@ -1,4 +1,5 @@
 #include "orc_ped_ref.h"
+#include "orc_cursor_patches.h"
 #include "orc_skin_ini_path_cache.h"
 #include "orc_weapon_audio_cache_policy.h"
 #include "orc_weapon_audio_decode_queue.h"
@@ -118,6 +119,51 @@ static void TestExistingPolicies() {
     root.parent=&leaf; assert(OrcClassifyBodyAttachmentFramePath(&leaf,valid,gun,parent)==OrcBodyAttachmentFrameClass::Invalid);
 }
 
+static void TestCursorPatches() {
+    using Patches = OrcCursorPatches;
+    Patches patches;
+    std::array<Patches::Bytes, Patches::Sites.size()> memory{};
+    auto index = [](std::uintptr_t address) {
+        for (std::size_t i = 0; i < Patches::Sites.size(); ++i)
+            if (Patches::Sites[i].address == address) return i;
+        assert(false); return std::size_t{0};
+    };
+    for (std::size_t i = 0; i < memory.size(); ++i) memory[i] = Patches::Sites[i].original;
+    auto read = [&](std::uintptr_t addr, Patches::Bytes& bytes, std::size_t) {
+        bytes = memory[index(addr)]; return true;
+    };
+    auto validMouseCall = [](std::uintptr_t, const Patches::Bytes&) { return false; };
+    auto replace = [&](std::uintptr_t addr, const Patches::Bytes& expected,
+                       const Patches::Bytes& desired, std::size_t count) {
+        auto& current = memory[index(addr)];
+        assert(current == expected);
+        for (std::size_t i = 0; i < count; ++i) current[i] = desired[i];
+        return count;
+    };
+    auto partial = [&](std::uintptr_t addr, const Patches::Bytes& expected,
+                       const Patches::Bytes& desired, std::size_t count) {
+        return replace(addr, expected, desired, index(addr) == 1 ? 2 : count);
+    };
+    assert(patches.Acquire(read, partial, validMouseCall) == Patches::AcquireResult::WriteFailed);
+    assert(patches.HasWrites());
+    auto restored = patches.Release(read, replace);
+    assert(!restored.pending && !restored.changedByOther && !patches.HasWrites());
+    for (std::size_t i = 0; i < memory.size(); ++i) assert(memory[i] == Patches::Sites[i].original);
+    assert(patches.Acquire(read, replace, validMouseCall) == Patches::AcquireResult::Acquired);
+    memory[1][0] = 0xCC; // Foreign hook must not be overwritten on release.
+    restored = patches.Release(read, replace);
+    assert(!restored.pending && restored.changedByOther && memory[1][0] == 0xCC);
+    memory[1] = Patches::Sites[1].original;
+    auto overreported = [&](std::uintptr_t addr, const Patches::Bytes& expected,
+                           const Patches::Bytes& desired, std::size_t count) {
+        replace(addr, expected, desired, count);
+        return count + 1;
+    };
+    assert(patches.Acquire(read, overreported, validMouseCall) == Patches::AcquireResult::WriteFailed);
+    restored = patches.Release(read, replace);
+    assert(!restored.pending && !restored.changedByOther && !patches.HasWrites());
+}
+
 int main() {
     static_assert(OrcPedRefMayBeLive(0) && OrcPedRefMayBeLive(0x100));
     static_assert(!OrcPedRefMayBeLive(kOrcInvalidPedRef) && !OrcPedRefMayBeLive(0x80) && !OrcPedRefMayBeLive(0x180));
@@ -125,6 +171,6 @@ int main() {
     static_assert(!OrcAudioCacheHasRoom(kOrcAudioBufferMaxBytes,1,1));
     static_assert(!OrcAudioCacheHasRoom(0,kOrcAudioBufferMaxEntries,0));
     static_assert(!OrcAudioCacheHasRoom(0,0,kOrcAudioBufferMaxBytes+1));
-    TestMissingPresetRetry(); TestAudioQueue(); TestAudioEviction(); TestExistingPolicies();
+    TestCursorPatches(); TestMissingPresetRetry(); TestAudioQueue(); TestAudioEviction(); TestExistingPolicies();
     std::cout << "OrcOutFit runtime policy tests passed\n";
 }

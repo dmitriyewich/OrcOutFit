@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -74,12 +75,13 @@ struct RuntimeState {
     HMODULE module = nullptr;
     std::uintptr_t base = 0;
     const SampVersionInfo* version = nullptr;
+    bool commandHookCreated = false;
     bool commandHookInstalled = false;
+    std::uint64_t nextHookAttemptMs = 0;
     SampSendCommandFn originalSendCommand = nullptr;
     std::string command = "/orcoutfit";
     ToggleCallback onToggle = nullptr;
     bool minHookInitialized = false;
-    bool ownsMinHookInit = false;
 } g_state;
 
 std::uintptr_t g_overlayCursorGame = 0;
@@ -151,18 +153,82 @@ bool StrEqualNoCase(const char* a, const char* b) {
     return *a == *b;
 }
 
+// Verify mapped image ownership and protection before trusting hard-coded RVAs.
+bool IsMappedModuleRange(HMODULE module, const void* address, std::size_t length, bool code) {
+    MEMORY_BASIC_INFORMATION region{};
+    if (!address || !length || !VirtualQuery(address, &region, sizeof(region))
+        || region.AllocationBase != module || region.State != MEM_COMMIT
+        || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return false;
+    const auto offset = reinterpret_cast<std::uintptr_t>(address)
+        - reinterpret_cast<std::uintptr_t>(region.BaseAddress);
+    if (offset >= region.RegionSize || length > region.RegionSize - offset)
+        return false;
+    const DWORD protect = region.Protect & 0xFF;
+    if (code)
+        return protect == PAGE_EXECUTE_READ || protect == PAGE_EXECUTE_READWRITE
+            || protect == PAGE_EXECUTE_WRITECOPY;
+    return protect == PAGE_READONLY || protect == PAGE_READWRITE || protect == PAGE_WRITECOPY
+        || protect == PAGE_EXECUTE_READ || protect == PAGE_EXECUTE_READWRITE
+        || protect == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool IsImageRva(HMODULE module, DWORD imageSize, std::uint32_t rva, std::size_t length, bool code) {
+    return rva < imageSize && length <= imageSize - rva
+        && IsMappedModuleRange(module, reinterpret_cast<const std::uint8_t*>(module) + rva, length, code);
+}
+
+std::uint32_t NetGameRef(const SampVersionInfo& version) {
+    // All eight verified clients store CNetGame 0x10 after their chat-input reference.
+    return version.chatInputOffset + 0x10;
+}
+
 const SampVersionInfo* DetectSampVersion(HMODULE sampModule) {
     if (!sampModule) return nullptr;
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(sampModule);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(
-        reinterpret_cast<const std::uint8_t*>(sampModule) + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
-    const DWORD ep = nt->OptionalHeader.AddressOfEntryPoint;
-    for (const auto& it : kSampVersions) {
-        if (it.entryPointRva == ep) return &it;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(sampModule);
+        if (!IsMappedModuleRange(sampModule, dos, sizeof(*dos), false)
+            || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(*dos))
+            || dos->e_lfanew > 0x100000)
+            return nullptr;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(
+            reinterpret_cast<const std::uint8_t*>(sampModule) + dos->e_lfanew);
+        if (!IsMappedModuleRange(sampModule, nt, sizeof(*nt), false)
+            || nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386
+            || nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER32)
+            || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+            return nullptr;
+        const DWORD size = nt->OptionalHeader.SizeOfImage;
+        const DWORD ep = nt->OptionalHeader.AddressOfEntryPoint;
+        for (const auto& it : kSampVersions) {
+            if (it.entryPointRva != ep) continue;
+            const std::uint32_t code[] = {it.sendCommandOffset, it.getPlayerPoolOffset,
+                it.getNameByIdOffset, it.idFindOffset, it.setCursorModeOffset};
+            const std::uint32_t data[] = {it.refGameOffset, NetGameRef(it), it.chatInputOffset,
+                it.dialogInfoOffset, it.scoreboardOffset, it.chatInputOffset - 0x1C,
+                it.chatInputOffset - 0x20, it.chatInputOffset - 0x24,
+                it.scoreboardOffset + 8, it.refGameOffset + 0x80};
+            for (auto rva : code)
+                if (!IsImageRva(sampModule, size, rva, 8, true)) return nullptr;
+            for (auto rva : data)
+                if (!IsImageRva(sampModule, size, rva, sizeof(void*), false)) return nullptr;
+            return &it;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
     }
     return nullptr;
+}
+
+bool CanProcessInputEnabling(const SampVersionInfo& version) {
+    // Exact 11-byte entry sequence verified in R1 through DL-R1.
+    const std::uint8_t signature[] = {0x56,0x8B,0xF1,0x8B,0x46,
+        static_cast<std::uint8_t>(version.version == SampVersion::R1 ? 0x55 : 0x61),
+        0x57,0x33,0xFF,0x3B,0xC7};
+    const auto* target = reinterpret_cast<const void*>(g_state.base + version.setCursorModeOffset - 0x120);
+    return IsMappedModuleRange(g_state.module, target, sizeof(signature), true)
+        && std::memcmp(target, signature, sizeof(signature)) == 0;
 }
 
 void __fastcall SendCommandDetour(void* thisPtr, void* /*edx*/, const char* text) {
@@ -184,6 +250,9 @@ void SetToggleCommand(const char* command) {
 void Poll(ToggleCallback onToggle) {
     g_state.onToggle = onToggle;
     if (g_state.commandHookInstalled) return;
+    const auto now = GetTickCount64();
+    if (now < g_state.nextHookAttemptMs) return;
+    g_state.nextHookAttemptMs = now + 1000;
 
     HMODULE sampModule = GetModuleHandleA("samp.dll");
     if (!sampModule) {
@@ -213,17 +282,26 @@ void Poll(ToggleCallback onToggle) {
             return;
         }
         g_state.minHookInitialized = true;
-        g_state.ownsMinHookInit = (st == MH_OK);
     }
 
     void* sendCommand = reinterpret_cast<void*>(g_state.base + g_state.version->sendCommandOffset);
-    if (MH_CreateHook(sendCommand, reinterpret_cast<void*>(&SendCommandDetour),
-                      reinterpret_cast<void**>(&g_state.originalSendCommand)) != MH_OK) {
-        OrcLogError("samp_bridge: MH_CreateHook SendCommand failed");
-        return;
+    if (!g_state.commandHookCreated) {
+        const MH_STATUS create = MH_CreateHook(sendCommand, reinterpret_cast<void*>(&SendCommandDetour),
+            reinterpret_cast<void**>(&g_state.originalSendCommand));
+        if (create != MH_OK) {
+            OrcLogError("samp_bridge: MH_CreateHook SendCommand -> %s", MH_StatusToString(create));
+            return;
+        }
+        g_state.commandHookCreated = true;
     }
-    if (MH_EnableHook(sendCommand) != MH_OK) {
-        OrcLogError("samp_bridge: MH_EnableHook SendCommand failed");
+    const MH_STATUS enable = MH_EnableHook(sendCommand);
+    if (enable != MH_OK && enable != MH_ERROR_ENABLED) {
+        OrcLogError("samp_bridge: MH_EnableHook SendCommand -> %s", MH_StatusToString(enable));
+        const MH_STATUS remove = MH_RemoveHook(sendCommand);
+        if (remove == MH_OK || remove == MH_ERROR_NOT_CREATED) {
+            g_state.commandHookCreated = false;
+            g_state.originalSendCommand = nullptr;
+        }
         return;
     }
     g_state.commandHookInstalled = true;
@@ -239,18 +317,7 @@ bool IsLocalPlayerGtaPed(const void* gtaPed) {
     if (gtaPed == local)
         return true;
     __try {
-        std::uint32_t netGameRef = 0;
-        switch (g_state.version->version) {
-        case SampVersion::R1: netGameRef = 0x0021A0F8; break;
-        case SampVersion::R2: netGameRef = 0x0021A100; break;
-        case SampVersion::R3:
-        case SampVersion::R3_1: netGameRef = 0x0026E8DC; break;
-        case SampVersion::R4:
-        case SampVersion::R4_2: netGameRef = 0x0026EA0C; break;
-        case SampVersion::R5_1: netGameRef = 0x0026EB94; break;
-        case SampVersion::DL_R1: netGameRef = 0x002ACA24; break;
-        default: return false;
-        }
+        const auto netGameRef = NetGameRef(*g_state.version);
         void* netGame = *reinterpret_cast<void**>(g_state.base + netGameRef);
         if (!netGame)
             return false;
@@ -260,13 +327,11 @@ bool IsLocalPlayerGtaPed(const void* gtaPed) {
             return false;
         auto idFind = reinterpret_cast<IdFindFn>(g_state.base + g_state.version->idFindOffset);
         unsigned short id = idFind(playerPool, gtaPed);
-        unsigned short localId = 0xFFFF;
-        if (g_state.version->localPlayerIdOffset != 0) {
-            localId = *reinterpret_cast<unsigned short*>(
-                reinterpret_cast<std::uint8_t*>(playerPool) + g_state.version->localPlayerIdOffset);
-        }
-        if (localId != 0xFFFF && id != 0xFFFF && id == localId)
-            return true;
+        const auto localId = *reinterpret_cast<const unsigned short*>(
+            reinterpret_cast<const std::uint8_t*>(playerPool) + g_state.version->localPlayerIdOffset);
+        // An identified remote player must never be treated as local by proximity.
+        if (id != 0xFFFF)
+            return localId != 0xFFFF && id == localId;
 
         const CPed* p = reinterpret_cast<const CPed*>(gtaPed);
         if (p->m_nType != ENTITY_TYPE_PED)
@@ -275,7 +340,8 @@ bool IsLocalPlayerGtaPed(const void* gtaPed) {
         CVector pb = p->GetPosition();
         const float dx = pa.x - pb.x, dy = pa.y - pb.y, dz = pa.z - pb.z;
         constexpr float kMaxDist = 0.15f;
-        if (dx * dx + dy * dy + dz * dz > kMaxDist * kMaxDist)
+        const float distanceSquared = dx * dx + dy * dy + dz * dz;
+        if (!std::isfinite(distanceSquared) || distanceSquared > kMaxDist * kMaxDist)
             return false;
         if ((int)local->m_nSelectedWepSlot != (int)p->m_nSelectedWepSlot)
             return false;
@@ -292,18 +358,7 @@ bool GetPedNickname(const void* gtaPed, char* outName, int outNameLen, bool* isL
     if (!gtaPed || !g_state.version || !g_state.base) return false;
 
     __try {
-        std::uint32_t netGameRef = 0;
-        switch (g_state.version->version) {
-        case SampVersion::R1:    netGameRef = 0x0021A0F8; break;
-        case SampVersion::R2:    netGameRef = 0x0021A100; break;
-        case SampVersion::R3:
-        case SampVersion::R3_1:  netGameRef = 0x0026E8DC; break;
-        case SampVersion::R4:
-        case SampVersion::R4_2:  netGameRef = 0x0026EA0C; break;
-        case SampVersion::R5_1:  netGameRef = 0x0026EB94; break;
-        case SampVersion::DL_R1: netGameRef = 0x002ACA24; break;
-        default: return false;
-        }
+        const auto netGameRef = NetGameRef(*g_state.version);
         void* netGame = *reinterpret_cast<void**>(g_state.base + netGameRef);
         if (!netGame) return false;
 
@@ -398,7 +453,9 @@ bool SyncSampOverlayCursor(CursorRequest request) {
                 setCursorMode(reinterpret_cast<void*>(game), kModeNone, 1);
                 // The normal SA:MP update does not run in GTA's front end.
                 // All supported clients place ProcessInputEnabling just before SetCursorMode.
-                if (FrontEndMenuManager.m_bMenuActive) {
+                if (ReadCursorMode(game) != kModeNone)
+                    return true; // Keep ownership so the next frame retries release.
+                if (FrontEndMenuManager.m_bMenuActive && CanProcessInputEnabling(*g_state.version)) {
                     using EnableInputFn = int(__thiscall*)(void*);
                     const auto enableInput = reinterpret_cast<EnableInputFn>(
                         g_state.base + g_state.version->setCursorModeOffset - 0x120);
@@ -434,7 +491,7 @@ bool SyncSampOverlayCursor(CursorRequest request) {
             OrcLogError("samp_bridge: SyncSampOverlayCursor SEH ex=0x%08X", GetExceptionCode());
             s_cursorExLogged = true;
         }
-        return false;
+        return request == CursorRequest::Release && g_overlayCursorGame != 0;
     }
 }
 
@@ -448,12 +505,12 @@ void Shutdown() {
     if (!g_state.minHookInitialized)
         return;
 
-    OrcLogInfo("samp_bridge: Shutdown (remove command hook%s)", g_state.ownsMinHookInit ? ", MH_Uninitialize" : "");
+    OrcLogInfo("samp_bridge: Shutdown (remove command hook)");
 
     __try {
         if (g_state.version && g_state.base) {
             void* sendCommand = reinterpret_cast<void*>(g_state.base + g_state.version->sendCommandOffset);
-            if (g_state.commandHookInstalled) {
+            if (g_state.commandHookCreated) {
                 MH_DisableHook(sendCommand);
                 MH_RemoveHook(sendCommand);
             }
@@ -462,6 +519,7 @@ void Shutdown() {
     __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 
+    g_state.commandHookCreated = false;
     g_state.commandHookInstalled = false;
     g_state.originalSendCommand = nullptr;
     g_state.version = nullptr;
@@ -470,10 +528,9 @@ void Shutdown() {
     g_state.command.clear();
     g_state.onToggle = nullptr;
 
-    if (g_state.ownsMinHookInit)
-        MH_Uninitialize();
+    // Other OrcOutFit subsystems still own MinHook entries during game shutdown.
     g_state.minHookInitialized = false;
-    g_state.ownsMinHookInit = false;
+    g_state.nextHookAttemptMs = 0;
 }
 
 } // namespace samp_bridge

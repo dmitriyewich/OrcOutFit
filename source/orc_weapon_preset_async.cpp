@@ -3,12 +3,13 @@
 #include "orc_path.h"
 
 #include <windows.h>
+#include <process.h>
+#include "orc_log.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -29,18 +30,18 @@ uint64_t g_invalidateEpoch = 0;
 uint64_t g_activeEpoch = 0;
 std::string g_activeKey;
 bool g_stopWorker = false;
-std::thread g_worker;
+HANDLE g_worker = nullptr;
 constexpr size_t kMaxPendingPresets = 64;
 constexpr size_t kMaxCompletedPresets = 4;
 
-void WorkerLoop() {
+unsigned __stdcall WorkerLoop(void*) {
     for (;;) {
         WeaponSkinPresetWork work{};
         {
             std::unique_lock<std::mutex> lock(g_mtx);
             g_cv.wait(lock, [] { return g_stopWorker || (!g_pending.empty() && g_completed.size() < kMaxCompletedPresets); });
             if (g_stopWorker)
-                return;
+                return 0;
             work = std::move(g_pending.front());
             g_pending.pop_front();
             g_activeEpoch = work.enqueueEpoch;
@@ -89,8 +90,13 @@ void OrcWeaponSkinPresetEnqueueLoad(std::string skinKeyLower, std::string iniPat
             std::any_of(g_completed.begin(), g_completed.end(), matches))
             return;
         if (g_pending.size() >= kMaxPendingPresets) return;
-        if (!g_worker.joinable())
-            g_worker = std::thread(WorkerLoop);
+        if (!g_worker) {
+            g_worker = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, &WorkerLoop, nullptr, 0, nullptr));
+            if (!g_worker) {
+                OrcLogInfoThrottled(966, 2000, "weapon skin preset: worker creation failed");
+                return;
+            }
+        }
         g_pending.push_back({g_invalidateEpoch, std::move(skinKeyLower), std::move(iniPath), loadedWriteTicks});
     }
     g_cv.notify_one();
@@ -127,8 +133,14 @@ void OrcWeaponSkinPresetAsyncShutdown() {
         g_hasCompleted.store(false, std::memory_order_release);
     }
     g_cv.notify_all();
-    if (g_worker.joinable())
-        g_worker.join();
+    if (g_worker) {
+        if (WaitForSingleObject(g_worker, INFINITE) != WAIT_OBJECT_0) {
+            OrcLogError("weapon skin preset: worker wait failed; not restarting");
+            return;
+        }
+        CloseHandle(g_worker);
+        g_worker = nullptr;
+    }
     std::lock_guard<std::mutex> lock(g_mtx);
     g_stopWorker = false;
 }

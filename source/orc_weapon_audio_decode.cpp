@@ -2,8 +2,6 @@
 
 #include "orc_weapon_audio_decode.h"
 
-#include "orc_log.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,7 +10,9 @@
 #include <cstdint>
 #include <memory>
 
-#include <windows.h>
+#include <filesystem>
+#include <string>
+#include <system_error>
 
 #define DR_WAV_IMPLEMENTATION
 #include "external/dr_libs/dr_wav.h"
@@ -27,7 +27,7 @@ extern "C" {
 
 namespace {
 constexpr size_t kMaxDecodedFrames = 4 * 1024 * 1024; // 16 MiB моно PCM
-constexpr DWORD kMaxEncodedBytes = 64 * 1024 * 1024;
+constexpr std::uintmax_t kMaxEncodedBytes = 64 * 1024 * 1024;
 constexpr unsigned kMaxSampleRate = 384000;
 constexpr unsigned kMaxChannels = 64;
 
@@ -52,11 +52,15 @@ bool OrcDecodeMono(unsigned channels, unsigned rate, uint64_t expectedFrames, Re
         const size_t remaining = kMaxDecodedFrames - offset;
         const size_t requested = std::min(interleaved.size() / channels, remaining + 1);
         const uint64_t framesRead = read(interleaved.data(), requested);
-        if (framesRead > remaining) {
-            error = "decoded audio exceeds 16 MiB";
+        if (framesRead > requested || framesRead > remaining) {
+            error = "invalid decoder frame count or decoded audio exceeds 16 MiB";
             return false;
         }
         const size_t frames = static_cast<size_t>(framesRead);
+        if (offset + frames > pcm.samples.capacity()) {
+            const size_t grown = std::max(offset + frames, pcm.samples.capacity() * 2u);
+            pcm.samples.reserve(std::min(kMaxDecodedFrames, grown));
+        }
         pcm.samples.resize(offset + frames);
         for (size_t frame = 0; frame < frames; ++frame) {
             double sum = 0.0;
@@ -135,26 +139,25 @@ bool OrcAudioDecodeFile(const char* path, OrcAudioPcm& out, std::string* errorOu
     out = {};
     const char* error = "";
     bool ok = false;
-    WIN32_FILE_ATTRIBUTE_DATA attributes{};
     if (!path || !path[0]) {
         error = "empty path";
-    } else if (!GetFileAttributesExA(path, GetFileExInfoStandard, &attributes) ||
-        (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        error = "audio file unavailable";
-    } else if (attributes.nFileSizeHigh != 0 || attributes.nFileSizeLow > kMaxEncodedBytes) {
-        error = "audio file exceeds 64 MiB";
     } else {
-        const char* ext = std::strrchr(path, '.');
-        if (ext && _stricmp(ext, ".wav") == 0)
-            ok = OrcDecodeWav(path, out, error);
-        else if (ext && _stricmp(ext, ".mp3") == 0)
-            ok = OrcDecodeMp3(path, out, error);
-        else if (ext && _stricmp(ext, ".flac") == 0)
-            ok = OrcDecodeFlac(path, out, error);
-        else if (ext && _stricmp(ext, ".ogg") == 0)
-            ok = OrcDecodeOgg(path, out, error);
-        else
-            error = "unknown extension";
+        std::error_code fileError;
+        const auto bytes = std::filesystem::file_size(path, fileError);
+        if (fileError) {
+            error = "audio file unavailable";
+        } else if (bytes > kMaxEncodedBytes) {
+            error = "audio file exceeds 64 MiB";
+        } else {
+            std::string ext = std::filesystem::path(path).extension().string();
+            for (auto& ch : ext)
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            if (ext == ".wav") ok = OrcDecodeWav(path, out, error);
+            else if (ext == ".mp3") ok = OrcDecodeMp3(path, out, error);
+            else if (ext == ".flac") ok = OrcDecodeFlac(path, out, error);
+            else if (ext == ".ogg") ok = OrcDecodeOgg(path, out, error);
+            else error = "unknown extension";
+        }
     }
     if (errorOut)
         *errorOut = error;

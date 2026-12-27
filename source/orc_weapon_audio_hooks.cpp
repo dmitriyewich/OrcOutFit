@@ -15,6 +15,7 @@
 #include "eWeaponType.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -47,7 +48,7 @@ CAEWeaponAudioEntity_WeaponReload_t g_WeaponReload_Orig = nullptr;
 CAEPedAudioEntity_HandlePedHit_t g_HandlePedHit_Orig = nullptr;
 CAEPedAudioEntity_HandlePedSwing_t g_HandlePedSwing_Orig = nullptr;
 
-DWORD g_gameThreadId = 0;
+std::atomic<DWORD> g_gameThreadId{0};
 bool g_hooksInstallAttempted = false;
 bool g_forwardingArizonaFire = false;
 HMODULE g_arizonaCore = nullptr;
@@ -70,8 +71,9 @@ bool IsCustomAudioEnabled() {
 
 }  // namespace
 
+bool OrcWeaponAudioIsGameThread() { return g_gameThreadId.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
 bool OrcWeaponAudioCanPlayCustom() {
-    return g_gameThreadId == GetCurrentThreadId() && IsCustomAudioEnabled() && !IsPaused();
+    return OrcWeaponAudioIsGameThread() && IsCustomAudioEnabled() && !IsPaused();
 }
 
 void OrcWeaponAudioHooksClearShootThrottleState() {
@@ -104,6 +106,7 @@ static bool OrcTryFirstExistingNumbered(const OrcWeaponAudioStemContext& ctx, co
     const uint16_t variants = OrcWeaponAudioNumberedVariants(ctx, prefix, maxAlt);
     if (variants == 0)
         return false;
+    maxAlt = std::clamp(maxAlt, 0, 10);
     int indices[10];
     int count = 0;
     for (int i = 0; i < maxAlt; ++i) {
@@ -318,7 +321,7 @@ static void __fastcall WeaponFire_Detour(CAEWeaponAudioEntity* self, void* /*edx
 
 static void __fastcall ArizonaWeaponFire_Detour(CAEWeaponAudioEntity* self, void* /*edx*/, eWeaponType weaponType,
     CPhysical* entity, int audioEventId) {
-    if (GetCurrentThreadId() != g_gameThreadId) {
+    if (!OrcWeaponAudioIsGameThread()) {
         g_ArizonaWeaponFire_Orig(self, weaponType, entity, audioEventId);
         return;
     }
@@ -328,8 +331,8 @@ static void __fastcall ArizonaWeaponFire_Detour(CAEWeaponAudioEntity* self, void
     // Arizona forwards ordinary weapons to the already hooked GTA entry.
     const bool previous = g_forwardingArizonaFire;
     g_forwardingArizonaFire = true;
-    g_ArizonaWeaponFire_Orig(self, weaponType, entity, audioEventId);
-    g_forwardingArizonaFire = previous;
+    __try { g_ArizonaWeaponFire_Orig(self, weaponType, entity, audioEventId); }
+    __finally { g_forwardingArizonaFire = previous; }
 }
 
 static const char* OrcReloadSuffixForEvent(int audioEventId) {

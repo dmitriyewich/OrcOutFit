@@ -805,7 +805,7 @@ static void ToggleOverlayFromSamp() {
 
 void RefreshActivationRouting() {
     overlay::SetToggleVirtualKey(g_activationVk);
-    const bool hotkeyAllowed = !samp_bridge::IsSampBuildKnown() || g_sampAllowActivationKey;
+    const bool hotkeyAllowed = !samp_bridge::IsCommandHookReady() || g_sampAllowActivationKey;
     overlay::SetHotkeyEnabled(hotkeyAllowed);
 }
 

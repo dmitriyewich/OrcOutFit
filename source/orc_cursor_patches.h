@@ -53,7 +53,7 @@ public:
                 continue;
             const auto written = replace(site.address, state.original, site.locked, site.size);
             state.current = state.original;
-            for (std::size_t j = 0; j < written; ++j)
+            for (std::size_t j = 0; j < written && j < site.size; ++j)
                 state.current[j] = site.locked[j];
             state.owned = state.current != state.original;
             if (written != site.size)
@@ -81,7 +81,7 @@ public:
                 continue;
             }
             const auto written = replace(site.address, state.current, state.original, site.size);
-            for (std::size_t j = 0; j < written; ++j)
+            for (std::size_t j = 0; j < written && j < site.size; ++j)
                 state.current[j] = state.original[j];
             state.owned = state.current != state.original;
             result.pending |= state.owned;

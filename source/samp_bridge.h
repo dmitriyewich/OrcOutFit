@@ -24,7 +24,7 @@ enum class CursorRequest { Acquire, KeepExisting, Release, YieldToPanel };
 bool SyncSampOverlayCursor(CursorRequest request);
 void RefreshSampOverlayCursorAfterReset();
 
-// Disable hooks and release MinHook state (safe to call multiple times).
+// Disable and remove only the bridge command hook (safe to call multiple times).
 void Shutdown();
 
 } // namespace samp_bridge

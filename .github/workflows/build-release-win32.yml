@@ -33,13 +33,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Checkout the INI parser dependency
-        run: git submodule update --init --depth 1 source/external/simpleini
+        run: git submodule update --init --depth 1 source/external/simpleini source/external/dr_libs source/external/stb_vorbis
       - name: Run portable runtime and INI tests
         run: |
           g++ -std=c++17 -pthread -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I source tests/runtime_policy_tests.cpp -o /tmp/orc-tests
           /tmp/orc-tests
           g++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I source -I source/external/simpleini tests/ini_parser_tests.cpp source/orc_ini_document.cpp source/orc_ini_held.cpp -o /tmp/orc-ini-tests
           /tmp/orc-ini-tests
+          g++ -std=c++17 -O1 -fsanitize=undefined -I source tests/audio_decoder_tests.cpp source/orc_weapon_audio_decode.cpp -o /tmp/orc-audio-tests
+          /tmp/orc-audio-tests
 
   debug:
     # Release packaging must remain a single-file ZIP of Release only.

@@ -175,6 +175,7 @@ static const OrcSoundEvent* OrcFindSoundEvent(const CAESound& sound) {
 
 static bool OrcSoundStillAlive(const CAESound& sound, const OrcManagedSound& managed) {
     return sound.m_nIsUsed && sound.m_nPlayingState == 0 && sound.m_pBaseAudio == managed.owner &&
+        sound.m_pPhysicalEntity == managed.ped &&
         sound.m_nBankSlotId == managed.event->bank && sound.m_nSoundIdInSlot == managed.event->sfx &&
         sound.m_nEvent == managed.event->event;
 }
@@ -239,18 +240,31 @@ static bool OrcTryStartLoop(const OrcWeaponAudioStemContext& ctx, const char* su
 
 static CAESound* __fastcall OrcRequestSoundDetour(void* manager, void*, CAESound* sound) {
     const auto original = reinterpret_cast<RequestSound>(kRequestSoundAddress);
+    auto nativeFallback = [&]() -> CAESound* {
+        CAESound* slot = original(manager, sound);
+        // GTA reuses CAESound slots even for identical owner/bank/event IDs.
+        // A newly allocated native sound must not inherit a stale muted entry.
+        if (slot && OrcWeaponAudioIsGameThread()) {
+            const auto old = g_managedSounds.find(slot);
+            if (old != g_managedSounds.end()) {
+                OrcWeaponAudioStopLoopSource(old->second.source);
+                g_managedSounds.erase(old);
+            }
+        }
+        return slot;
+    };
     if (!sound || !OrcWeaponAudioCanPlayCustom())
-        return original(manager, sound);
+        return nativeFallback();
 
     const OrcSoundEvent* event = OrcFindSoundEvent(*sound);
     if (!event)
-        return original(manager, sound);
+        return nativeFallback();
 
     // These verified request sites all register the emitting entity before the call.
     CPed* ped = OrcWeaponAudioPedFromPhysical(reinterpret_cast<CPhysical*>(sound->m_pPhysicalEntity));
     OrcWeaponAudioStemContext ctx;
     if (!ped || !OrcWeaponAudioTryBuildStemContext(ped, event->weapon, ctx))
-        return original(manager, sound);
+        return nativeFallback();
 
     // Resolve the runtime hook only for recognized sounds that can actually be replaced.
     const ALuint buffer = OrcWeaponAudioResolveFirstPlayableAudioBuffer(ctx, event->suffix);
@@ -258,11 +272,11 @@ static CAESound* __fastcall OrcRequestSoundDetour(void* manager, void*, CAESound
     const ALuint cuttingBuffer = event->cuttingSuffix && ownedByPed
         ? OrcWeaponAudioResolveFirstPlayableAudioBuffer(ctx, event->cuttingSuffix) : 0;
     if (!buffer && !cuttingBuffer)
-        return original(manager, sound);
+        return nativeFallback();
 
     const RequestSound native = OrcNativeRequestSound();
     if (!native)
-        return original(manager, sound);
+        return nativeFallback();
 
     OrcManagedSound managed{};
     managed.event = event;
@@ -278,10 +292,10 @@ static CAESound* __fastcall OrcRequestSoundDetour(void* manager, void*, CAESound
         if (buffer) {
             OrcStartManagedLoop(managed, buffer, managed.params.gain, CTimer::m_snTimeInMilliseconds);
             if (!managed.source && !cuttingBuffer)
-                return original(manager, sound);
+                return nativeFallback();
         }
     } else if (!OrcWeaponAudioTryPlaySuffix(ctx, event->suffix, OrcLoopGain(), OrcWeaponAudioSpatialForPed(ped))) {
-        return original(manager, sound);
+        return nativeFallback();
     }
 
     CAESound* slot = native(manager, sound);

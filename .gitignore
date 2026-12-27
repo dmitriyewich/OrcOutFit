@@ -3,6 +3,7 @@ build/
 tests/*
 !tests/runtime_policy_tests.cpp
 !tests/ini_parser_tests.cpp
+!tests/audio_decoder_tests.cpp
 bin/
 obj/
 Debug/

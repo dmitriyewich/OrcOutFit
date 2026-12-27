@@ -11,6 +11,10 @@
 #include <string>
 #include <thread>
 #include <utility>
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#endif
 
 // Decode on a worker; game/OpenAL operations remain on the game thread. Two
 // completed results plus one in-flight decode bound transient PCM to 48 MiB.
@@ -30,7 +34,7 @@ public:
     OrcAudioDecodeQueue& operator=(const OrcAudioDecodeQueue&) = delete;
 
     bool Enqueue(const std::string& path) {
-        if (path.empty()) return false;
+        if (path.empty() || !decoder_) return false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ || (activeEpoch_ == epoch_ && activePath_ == path) ||
@@ -38,7 +42,7 @@ public:
                 std::any_of(ready_.begin(), ready_.end(), [&](const Result& r) { return r.path == path; }))
                 return false;
             if (pending_.size() >= kMaxPending) return false;
-            if (!thread_.joinable()) thread_ = std::thread([this] { Run(); });
+            if (!StartWorkerLocked()) return false;
             pending_.push_back(path);
         }
         cv_.notify_one();
@@ -66,7 +70,7 @@ public:
         cv_.notify_one();
     }
 
-    void Shutdown() {
+    bool Shutdown() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
@@ -75,10 +79,37 @@ public:
             ready_.clear();
         }
         cv_.notify_all();
+#ifdef _WIN32
+        if (thread_) {
+            if (WaitForSingleObject(thread_, INFINITE) != WAIT_OBJECT_0) return false;
+            CloseHandle(thread_);
+            thread_ = nullptr;
+        }
+#else
         if (thread_.joinable()) thread_.join();
+#endif
+        return true;
     }
 
 private:
+    bool StartWorkerLocked() {
+#ifdef _WIN32
+        if (thread_) return true;
+        thread_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, &OrcAudioDecodeQueue::WorkerEntry, this, 0, nullptr));
+        return thread_ != nullptr;
+#else
+        if (thread_.joinable()) return true;
+        try { thread_ = std::thread([this] { Run(); }); }
+        catch (...) { return false; }
+        return true;
+#endif
+    }
+#ifdef _WIN32
+    static unsigned __stdcall WorkerEntry(void* context) {
+        static_cast<OrcAudioDecodeQueue*>(context)->Run();
+        return 0;
+    }
+#endif
     void Run() {
         for (;;) {
             Result result;
@@ -116,5 +147,9 @@ private:
     std::uint64_t epoch_ = 0;
     std::uint64_t activeEpoch_ = 0;
     bool stopping_ = false;
+#ifdef _WIN32
+    HANDLE thread_ = nullptr;
+#else
     std::thread thread_;
+#endif
 };

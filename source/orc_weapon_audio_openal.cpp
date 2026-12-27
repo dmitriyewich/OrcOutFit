@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,7 @@ struct OrcLoopSource {
     std::optional<bool> reverbEnabled;
     std::optional<bool> reverbInteriorOnly;
     bool useReverb;
+    bool pendingDelete = false;
 };
 
 static std::unordered_map<ALuint, OrcLoopSource> g_loopSources;
@@ -70,7 +72,10 @@ static std::unordered_map<std::string, OrcCachedAudioBuffer> g_bufferByPath;
 static std::mutex g_bufferMutex;
 static std::size_t g_bufferBytes = 0;
 static bool g_bufferResetPending = false;
-static OrcAudioDecodeQueue g_decodeQueue(&OrcAudioDecodeFile);
+// Construct lazily; explicitly join/delete in game shutdown, never from a DLL
+// static destructor while Windows holds the loader lock.
+static OrcAudioDecodeQueue* g_decodeQueue = nullptr;
+static bool g_stopEphemeralPending = false;
 
 static bool g_efxSupported = false;
 static bool g_efxReady = false;
@@ -222,7 +227,8 @@ ALuint OrcGetOrCreateBufferForPath(const std::string& path) {
             return it->second.id;
         g_bufferByPath.erase(it);
     }
-    g_decodeQueue.Enqueue(path);
+    if (!g_decodeQueue) g_decodeQueue = new (std::nothrow) OrcAudioDecodeQueue(&OrcAudioDecodeFile);
+    if (g_decodeQueue) g_decodeQueue->Enqueue(path);
     return 0; // Preserve native GTA audio while decoding or waiting for memory.
 }
 
@@ -233,7 +239,7 @@ void OrcWeaponAudioPumpDecodedBuffers() {
     std::lock_guard<std::mutex> sourcesLock(g_ephemeralMutex);
     std::lock_guard<std::mutex> bufferLock(g_bufferMutex);
     OrcAudioDecodeQueue::Result result;
-    if (!g_decodeQueue.TryPop(result) || g_bufferByPath.find(result.path) != g_bufferByPath.end())
+    if (!g_decodeQueue || !g_decodeQueue->TryPop(result) || g_bufferByPath.find(result.path) != g_bufferByPath.end())
         return;
     const ULONGLONG now = GetTickCount64();
     auto rememberFailure = [&](ULONGLONG retryAfter) {
@@ -306,6 +312,27 @@ static void OrcWeaponAudioSyncListener() {
     }
 }
 
+static bool TryDeleteAudioSource(ALuint source) {
+    alGetError();
+    alDeleteSources(1, &source);
+    const ALenum error = alGetError();
+    return error == AL_NO_ERROR || !alIsSource(source);
+}
+
+static void OrcDrainDeferredAudioStops() {
+    for (auto it = g_loopSources.begin(); it != g_loopSources.end();) {
+        if (it->second.pendingDelete && TryDeleteAudioSource(it->first)) it = g_loopSources.erase(it);
+        else ++it;
+    }
+    if (g_stopEphemeralPending) {
+        std::lock_guard<std::mutex> lock(g_ephemeralMutex);
+        const auto last = std::remove_if(g_ephemeralSources.begin(), g_ephemeralSources.end(),
+            [](const auto& slot) { return TryDeleteAudioSource(slot.source); });
+        g_ephemeralSources.erase(last, g_ephemeralSources.end());
+        g_stopEphemeralPending = !g_ephemeralSources.empty();
+    }
+}
+
 static bool OrcWeaponAudioConfirmDeviceConnected() {
     ALCint connected = ALC_FALSE;
     alcGetIntegerv(g_alcDevice, ALC_CONNECTED, 1, &connected);
@@ -335,6 +362,7 @@ bool OrcWeaponAudioHasActiveContext() {
 bool OrcWeaponAudioEnsureAlContextCurrent() {
     if (!OrcWeaponAudioMakeContextCurrent() || !OrcWeaponAudioCheckDevice())
         return false;
+    OrcDrainDeferredAudioStops();
     OrcWeaponAudioSyncListener();
     return true;
 }
@@ -382,6 +410,8 @@ static bool OrcWeaponAudioStartSource(ALuint buffer, const OrcWeaponAudioPlayPar
     if (FrontEndMenuManager.m_bMenuActive || CTimer::m_UserPause || CTimer::m_CodePause || CTimer::ms_fTimeScale <= 0.0f)
         return false;
 
+    OrcDrainDeferredAudioStops();
+    if (g_stopEphemeralPending) return false; // do not mix new sources with a deferred stop
     ALuint src = 0;
     if (!OrcWeaponAudioGenOneSource(src)) {
         OrcWeaponAudioPruneEphemeralSources();
@@ -440,9 +470,11 @@ bool OrcWeaponAudioIsLoopSourcePlaying(ALuint source) {
 
 void OrcWeaponAudioStopLoopSource(ALuint& inOutSource) {
     const auto it = g_loopSources.find(inOutSource);
-    if (it != g_loopSources.end() && OrcWeaponAudioMakeContextCurrent()) {
-        alDeleteSources(1, &inOutSource);
-        g_loopSources.erase(it);
+    if (it != g_loopSources.end()) {
+        if (OrcWeaponAudioMakeContextCurrent() && TryDeleteAudioSource(inOutSource))
+            g_loopSources.erase(it);
+        else
+            it->second.pendingDelete = true;
     }
     inOutSource = 0;
 }
@@ -456,9 +488,7 @@ void OrcWeaponAudioSyncLoopSourceWorldPos(ALuint& source, CPed* ped, float gain)
     ALint state = AL_STOPPED;
     alGetSourcei(source, AL_SOURCE_STATE, &state);
     if (state != AL_PLAYING) {
-        alDeleteSources(1, &source);
-        g_loopSources.erase(it);
-        source = 0;
+        OrcWeaponAudioStopLoopSource(source);
         return;
     }
 
@@ -476,7 +506,7 @@ void OrcWeaponAudioSyncLoopSourceWorldPos(ALuint& source, CPed* ped, float gain)
 }
 
 void OrcWeaponAudioClearBufferCache() {
-    g_decodeQueue.Invalidate();
+    if (g_decodeQueue) g_decodeQueue->Invalidate();
     if (!OrcWeaponAudioMakeContextCurrent()) {
         std::lock_guard<std::mutex> lock(g_bufferMutex);
         g_bufferResetPending = !g_bufferByPath.empty();
@@ -491,6 +521,7 @@ void OrcWeaponAudioClearBufferCache() {
     for (const auto& slot : g_ephemeralSources)
         alDeleteSources(1, &slot.source);
     g_ephemeralSources.clear();
+    g_stopEphemeralPending = false;
 
     std::lock_guard<std::mutex> bufferLock(g_bufferMutex);
     for (const auto& entry : g_bufferByPath) {
@@ -503,7 +534,14 @@ void OrcWeaponAudioClearBufferCache() {
 }
 
 void OrcWeaponAudioOpenAlShutdown() {
-    g_decodeQueue.Shutdown();
+    if (g_decodeQueue) {
+        if (g_decodeQueue->Shutdown()) {
+            delete g_decodeQueue;
+            g_decodeQueue = nullptr;
+        } else {
+            OrcLogError("weapon audio: decoder thread wait failed; keeping queue alive during shutdown");
+        }
+    }
     if (g_alcContext) {
         if (OrcWeaponAudioMakeContextCurrent()) {
             OrcWeaponAudioClearBufferCache();
@@ -522,6 +560,7 @@ void OrcWeaponAudioOpenAlShutdown() {
     {
         std::lock_guard<std::mutex> sourcesLock(g_ephemeralMutex);
         g_ephemeralSources.clear();
+        g_stopEphemeralPending = false;
         std::lock_guard<std::mutex> bufferLock(g_bufferMutex);
         g_bufferByPath.clear();
         g_bufferBytes = 0;
@@ -533,16 +572,13 @@ void OrcWeaponAudioOpenAlShutdown() {
 }
 
 void OrcWeaponAudioStopEphemeralSources() {
-    if (!OrcWeaponAudioMakeContextCurrent())
-        return;
-    std::lock_guard<std::mutex> lock(g_ephemeralMutex);
-    for (const auto& slot : g_ephemeralSources)
-        alDeleteSources(1, &slot.source);
-    g_ephemeralSources.clear();
+    g_stopEphemeralPending = true;
+    if (OrcWeaponAudioMakeContextCurrent()) OrcDrainDeferredAudioStops();
 }
 
 void OrcWeaponAudioPruneEphemeralSources() {
     std::lock_guard<std::mutex> lock(g_ephemeralMutex);
+    if (g_stopEphemeralPending) return;
     const uint32_t now = CTimer::m_snTimeInMilliseconds;
     const auto newEnd = std::remove_if(g_ephemeralSources.begin(), g_ephemeralSources.end(), [now](auto& slot) {
         if (slot.pendingPedRef >= 0) {
