@@ -34,7 +34,7 @@ RwTexture* __cdecl FindWeaponIconForHud(RwTexDictionary* dict, unsigned int hash
         if (RwTexture* texture = OrcWeaponHudResolveIconTexture(ped, weaponType, hash))
             return texture;
     }
-    return RwTexDictionaryFindHashNamedTexture(dict, hash);
+    return dict ? RwTexDictionaryFindHashNamedTexture(dict, hash) : nullptr;
 }
 
 void __cdecl CHud_DrawWeaponIcon_Detour(CPed* ped, int x, int y, float alpha) {
@@ -44,8 +44,11 @@ void __cdecl CHud_DrawWeaponIcon_Detour(CPed* ped, int x, int y, float alpha) {
         ped && ped == FindPlayerPed(0)) {
         g_localHudPed = ped;
     }
-    g_drawWeaponIconOriginal(ped, x, y, alpha);
-    g_localHudPed = previous;
+    __try {
+        g_drawWeaponIconOriginal(ped, x, y, alpha);
+    } __finally {
+        g_localHudPed = previous;
+    }
 }
 }  // namespace
 
@@ -68,20 +71,22 @@ void OrcWeaponHudEnsureDrawWeaponIconHookInstalled() {
     void* entry = reinterpret_cast<void*>(kDrawWeaponIcon);
     status = MH_CreateHook(entry, reinterpret_cast<void*>(&CHud_DrawWeaponIcon_Detour),
         reinterpret_cast<void**>(&g_drawWeaponIconOriginal));
-    if (status != MH_OK) {
+    if (status != MH_OK && (status != MH_ERROR_ALREADY_CREATED || !g_drawWeaponIconOriginal)) {
         OrcLogError("HUD weapon icon: MH_CreateHook -> %s", MH_StatusToString(status));
         return;
     }
     status = MH_EnableHook(entry);
-    if (status != MH_OK) {
-        MH_RemoveHook(entry);
+    if (status != MH_OK && status != MH_ERROR_ENABLED) {
+        const MH_STATUS removed = MH_RemoveHook(entry);
+        if (removed == MH_OK || removed == MH_ERROR_NOT_CREATED) g_drawWeaponIconOriginal = nullptr;
         OrcLogError("HUD weapon icon: MH_EnableHook -> %s", MH_StatusToString(status));
         return;
     }
 
     plugin::patch::RedirectCall(kFindWeaponIconCall, reinterpret_cast<void*>(&FindWeaponIconForHud));
     if (ReadWeaponIconLookupTarget() != reinterpret_cast<uintptr_t>(&FindWeaponIconForHud)) {
-        MH_RemoveHook(entry);
+        const MH_STATUS removed = MH_RemoveHook(entry);
+        if (removed == MH_OK || removed == MH_ERROR_NOT_CREATED) g_drawWeaponIconOriginal = nullptr;
         OrcLogError("HUD weapon icon: call patch failed at 0x%08X", static_cast<unsigned>(kFindWeaponIconCall));
         return;
     }

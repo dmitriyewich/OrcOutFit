@@ -7,6 +7,7 @@
 #include "NodeName.h"
 
 #include "orc_app.h"
+#include "orc_attach.h"
 #include "orc_log.h"
 #include "orc_weapon_assets.h"
 #include "orc_weapon_gunflash_state.h"
@@ -234,24 +235,25 @@ RpAtomic* PrepareBodyWeaponAtomicCb(RpAtomic* atomic, void* data) {
 
 struct BodyMaterialInitContext {
     std::vector<RpMaterial*>* pinnedMaterials = nullptr;
+    bool failed = false;
 };
 
 RpMaterial* InitStockBodyWeaponMaterialCb(RpMaterial* material, void* data) {
     auto* context = reinterpret_cast<BodyMaterialInitContext*>(data);
     if (!material || !context || !context->pinnedMaterials)
         return material;
-    ++material->refCount;
-    context->pinnedMaterials->push_back(material);
-    material->color.red = 255;
-    material->color.green = 255;
-    material->color.blue = 255;
+    if (material->refCount <= 0 || material->refCount == 0x7fff) {
+        context->failed = true;
+        return material;
+    }
+    context->pinnedMaterials->push_back(material); // Reserve all slots before the callback.
+    RpMaterialAddRef(material);
     return material;
 }
 
 RpAtomic* InitStockBodyWeaponAtomicCb(RpAtomic* atomic, void* data) {
     // The first pass hid gunflash. Never modify its shared geometry or material here.
     if (atomic && atomic->geometry && (RpAtomicGetFlags(atomic) & kOrcRpAtomicRenderFlag) != 0u) {
-        atomic->geometry->flags |= rpGEOMETRYMODULATEMATERIALCOLOR;
         RpGeometryForAllMaterials(atomic->geometry, InitStockBodyWeaponMaterialCb, data);
     }
     return atomic;
@@ -333,11 +335,16 @@ bool OrcPrepareWeaponObjectForBodyAttachment(RwObject*& object,
             LogPreparationErrorOnce(stockWeaponModelId, 9u, "attachmentInitSeh");
             return false;
         }
+        if (materialContext.failed) {
+            OrcReleaseWeaponBodyMaterialPins(outPinnedMaterials);
+            LogPreparationErrorOnce(stockWeaponModelId, 11u, "invalidMaterialRefcount");
+            return false;
+        }
     }
 
     const char* materialContract =
         materialPolicy == OrcWeaponBodyMaterialPolicy::GitHubWhiteModulatePinned
-        ? "whiteModulatePinned"
+        ? "drawScopedWhiteModulatePinned"
         : "preserved";
 
     if (context.traceDetails) {
@@ -377,14 +384,13 @@ bool OrcPrepareWeaponObjectForBodyAttachment(RwObject*& object,
 }
 
 void OrcReleaseWeaponBodyMaterialPins(std::vector<RpMaterial*>& pinnedMaterials) {
-    __try {
-        for (RpMaterial* material : pinnedMaterials) {
+    for (RpMaterial* material : pinnedMaterials) {
+        __try {
             if (material && material->refCount > 0)
-                --material->refCount;
+                RpMaterialDestroy(material);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            OrcLogInfoThrottled(496, 5000u, "weapon body: material pin release SEH ex=0x%08X", GetExceptionCode());
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        OrcLogError("weapon body: material pin release SEH ex=0x%08X pins=%zu",
-            GetExceptionCode(), pinnedMaterials.size());
     }
     pinnedMaterials.clear();
 }
@@ -478,12 +484,16 @@ bool OrcRenderBodyWeaponObjectWithTextures(CPed* ped,
             __try {
                 OrcApplyWeaponTexturesCombined(
                     ped, weaponType, object, customAsset, weaponMeshIsReplacement);
-                rendered = RpClumpRender(reinterpret_cast<RpClump*>(object)) != nullptr;
+                rendered = weaponMeshIsReplacement
+                    ? RpClumpRender(reinterpret_cast<RpClump*>(object)) != nullptr
+                    : OrcDrawStockAttachment(object, OrcStockAttachmentAppearance::BodyWeaponPreserveAlpha);
             } __finally {
                 OrcRestoreWeaponTextureOverrides(textureRestorePoint);
             }
         } else {
-            rendered = RpClumpRender(reinterpret_cast<RpClump*>(object)) != nullptr;
+            rendered = weaponMeshIsReplacement
+                    ? RpClumpRender(reinterpret_cast<RpClump*>(object)) != nullptr
+                    : OrcDrawStockAttachment(object, OrcStockAttachmentAppearance::BodyWeaponPreserveAlpha);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (!g_bodyTextureDrawSehLogged) {

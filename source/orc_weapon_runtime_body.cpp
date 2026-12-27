@@ -44,6 +44,8 @@ static int FindFree(RenderedWeapon* arr) {
 }
 
 static RwObject* CreateStockWeaponObject(int modelId, RwMatrix& matrix) {
+    if (!CModelInfo::ms_modelInfoPtrs || modelId <= 0 || modelId >= CModelInfo::ms_modelInfoCount)
+        return nullptr;
     auto* modelInfo = CModelInfo::GetModelInfo(modelId);
     if (!modelInfo)
         return nullptr;
@@ -87,7 +89,7 @@ static void LogWeaponInstance(CPed* ped, const RenderedWeapon& r, OrcWeaponBodyI
         ? "orcReplacement"
         : (source == OrcWeaponBodyInstanceSource::StockFallback ? "stockFallback" : "stock");
     OrcLogInfo("weapon body instance: pedRef=%d wt=%d model=%d source=%s stockClone=%s key=%s object=%p",
-        CPools::GetPedRef(ped),
+        OrcSafeGetPedRef(ped),
         r.weaponType,
         r.modelId,
         sourceName,
@@ -115,8 +117,10 @@ static void TryCreateStockInstance(CPed* ped, RenderedWeapon& r, int boneId) {
             return;
         r.rwObject = object;
     } __finally {
-        if (!r.rwObject)
+        if (!r.rwObject) {
+            OrcReleaseWeaponBodyMaterialPins(r.pinnedMaterials);
             OrcDestroyRwObjectInstance(object);
+        }
     }
     LogWeaponInstance(ped, r, source);
 }
@@ -134,8 +138,10 @@ static bool TryCreateReplacementInstance(RenderedWeapon& r, WeaponReplacementAss
         r.usesReplacementMesh = true;
         return true;
     } __finally {
-        if (!r.rwObject)
+        if (!r.rwObject) {
+            OrcReleaseWeaponBodyMaterialPins(r.pinnedMaterials);
             OrcDestroyRwObjectInstance(object);
+        }
     }
 }
 
@@ -247,7 +253,7 @@ static int GetWantedSecondaryBone(CPed* ped, int weaponType) {
 }
 
 void OrcSyncPedWeapons(CPed* ped, RenderedWeapon* arr, const std::vector<char>* suppress) {
-    if (!CanDrawBodyWeapons(ped)) return;
+    if (!arr || !CanDrawBodyWeapons(ped)) return;
     constexpr auto inventorySize = std::extent_v<decltype(CPed::m_aWeapons)>;
     const auto selectedSlot = ped->m_nSelectedWepSlot;
     const int selectedType = selectedSlot < inventorySize ? ped->m_aWeapons[selectedSlot].m_eWeaponType : 0;

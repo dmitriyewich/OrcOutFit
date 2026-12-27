@@ -9,4 +9,6 @@ RpAtomic* OrcInitAttachmentAtomicCB(RpAtomic* a, void* data);
 RpAtomic* OrcPrepAtomicCB(RpAtomic* a, void* data);
 
 // Temporarily neutralize shared stock geometry/materials and restore them after drawing.
-bool OrcDrawStockAttachment(RwObject* object);
+enum class OrcStockAttachmentAppearance { ObjectOpaque, BodyWeaponPreserveAlpha };
+bool OrcDrawStockAttachment(RwObject* object,
+    OrcStockAttachmentAppearance appearance = OrcStockAttachmentAppearance::ObjectOpaque);

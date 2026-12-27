@@ -2,6 +2,7 @@
 
 #include "plugin.h"
 #include "CWeaponInfo.h"
+#include "CModelInfo.h"
 #include "eWeaponType.h"
 
 #include "orc_log.h"
@@ -22,7 +23,7 @@ bool g_weaponDatHookInstalled = false;
 int(__cdecl* g_LoadWeaponObject_Orig)(const char* line) = nullptr;
 
 static void StoreWeaponObjectDffByModelId(int modelId, const char* dffName) {
-    if (modelId <= 0 || !dffName || !dffName[0])
+    if (modelId <= 0 || modelId >= CModelInfo::ms_modelInfoCount || !dffName || !dffName[0])
         return;
     if ((int)g_weaponObjectDffByModelId.size() <= modelId)
         g_weaponObjectDffByModelId.resize(modelId + 1);
@@ -71,7 +72,7 @@ const char* OrcTryGetWeaponObjectDffNameByModelId(int modelId) {
 }
 
 void OrcWeaponsMapLoadedModelIdToType(int wt, int modelId) {
-    if (wt <= 0 || wt > 255 || modelId <= 0)
+    if (wt <= 0 || wt > 255 || modelId <= 0 || modelId >= CModelInfo::ms_modelInfoCount)
         return;
     if ((int)g_weaponDatModelId.size() <= wt)
         g_weaponDatModelId.resize(wt + 1, 0);
@@ -123,25 +124,29 @@ int OrcWeaponsFindCachedTypeByModelId(int modelId) {
 
 void OrcWeaponsEnsureWeaponDatHookInstalled() {
     if (g_weaponDatHookInstalled) return;
-    g_weaponDatHookInstalled = true;
-    g_weaponDatModelId.assign(256 + 1, 0);
-    g_weaponDatIdeName.assign(256 + 1, {});
-    g_weaponObjectDffByModelId.assign(512, {});
+    if (g_weaponDatModelId.empty()) g_weaponDatModelId.assign(256 + 1, 0);
+    if (g_weaponDatIdeName.empty()) g_weaponDatIdeName.assign(256 + 1, {});
+    if (g_weaponObjectDffByModelId.empty()) g_weaponObjectDffByModelId.assign(512, {});
 
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
         OrcLogError("LoadWeaponObject hook: MH_Initialize -> %s", MH_StatusToString(st));
         return;
     }
-    if (MH_CreateHook(reinterpret_cast<void*>(0x5B3FB0),
-                      reinterpret_cast<void*>(&LoadWeaponObject_Detour),
-                      reinterpret_cast<void**>(&g_LoadWeaponObject_Orig)) != MH_OK) {
-        OrcLogError("LoadWeaponObject hook: MH_CreateHook failed");
+    void* target = reinterpret_cast<void*>(0x5B3FB0);
+    st = MH_CreateHook(target, reinterpret_cast<void*>(&LoadWeaponObject_Detour),
+        reinterpret_cast<void**>(&g_LoadWeaponObject_Orig));
+    if (st != MH_OK && (st != MH_ERROR_ALREADY_CREATED || !g_LoadWeaponObject_Orig)) {
+        OrcLogError("LoadWeaponObject hook: MH_CreateHook -> %s", MH_StatusToString(st));
         return;
     }
-    st = MH_EnableHook(reinterpret_cast<void*>(0x5B3FB0));
-    if (st != MH_OK)
+    st = MH_EnableHook(target);
+    if (st != MH_OK && st != MH_ERROR_ENABLED) {
+        const MH_STATUS removed = MH_RemoveHook(target);
+        if (removed == MH_OK || removed == MH_ERROR_NOT_CREATED) g_LoadWeaponObject_Orig = nullptr;
         OrcLogError("LoadWeaponObject hook: MH_EnableHook -> %s", MH_StatusToString(st));
-    else
-        OrcLogInfo("LoadWeaponObject hook installed (0x5B3FB0)");
+        return;
+    }
+    g_weaponDatHookInstalled = true;
+    OrcLogInfo("LoadWeaponObject hook installed (0x5B3FB0)");
 }
