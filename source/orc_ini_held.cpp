@@ -45,21 +45,21 @@ void OrcReadHeldWeaponSectionFromIni(HeldWeaponPoseCfg& h, const OrcIniDocument&
     else
         h.enabled = OrcIniSectionHasHeldTweakKey(doc, section);
 
-    auto F = [&](const char* key, float def) -> float {
+    auto F = [&](const char* key, float def, float low, float high) -> float {
         const std::string s = doc.GetString(section, key, "");
-        return OrcIniFiniteFloat(s, def);
+        return OrcIniBoundedFloat(s, def, low, high);
     };
 
-    h.x = F("HeldOffsetX", h.x);
-    h.y = F("HeldOffsetY", h.y);
-    h.z = F("HeldOffsetZ", h.z);
-    const float rxDeg = F("HeldRotationX", h.rx / D2R);
-    const float ryDeg = F("HeldRotationY", h.ry / D2R);
-    const float rzDeg = F("HeldRotationZ", h.rz / D2R);
+    h.x = F("HeldOffsetX", h.x, -100.0f, 100.0f);
+    h.y = F("HeldOffsetY", h.y, -100.0f, 100.0f);
+    h.z = F("HeldOffsetZ", h.z, -100.0f, 100.0f);
+    const float rxDeg = F("HeldRotationX", h.rx / D2R, -1000.0f / D2R, 1000.0f / D2R);
+    const float ryDeg = F("HeldRotationY", h.ry / D2R, -1000.0f / D2R, 1000.0f / D2R);
+    const float rzDeg = F("HeldRotationZ", h.rz / D2R, -1000.0f / D2R, 1000.0f / D2R);
     h.rx = rxDeg * D2R;
     h.ry = ryDeg * D2R;
     h.rz = rzDeg * D2R;
-    const float scale = F("HeldScale", h.scale);
+    const float scale = F("HeldScale", h.scale, 0.0f, 1000.0f);
     if (scale > 0.0f && scale <= 1000.0f)
         h.scale = scale;
 }

@@ -86,28 +86,33 @@ char    g_gameTextureDir[MAX_PATH] = {};
 char    g_gameWeaponGunsDir[MAX_PATH] = {};
 char    g_gameWeaponGunsNickDir[MAX_PATH] = {};
 
-static void LogInit() {
+static bool LogInit() {
     char modPath[MAX_PATH] = {};
-    GetModuleFileNameA(g_module, modPath, MAX_PATH);
+    const DWORD length = GetModuleFileNameA(g_module, modPath, MAX_PATH);
+    if (!length || length >= MAX_PATH)
+        return false;
+    char* slash = strrchr(modPath, '\\');
+    char* forwardSlash = strrchr(modPath, '/');
+    if (!slash || (forwardSlash && forwardSlash > slash)) slash = forwardSlash;
+    if (!slash || !slash[1])
+        return false;
     char moduleDir[MAX_PATH] = {};
-    _snprintf_s(moduleDir, _TRUNCATE, "%s", modPath);
-    char* slash = strrchr(moduleDir, '\\');
-    if (!slash) slash = strrchr(moduleDir, '/');
-    if (slash) *slash = 0;
-
-    char* dot = strrchr(modPath, '.');
+    const size_t dirLength = static_cast<size_t>(slash - modPath);
+    memcpy(moduleDir, modPath, dirLength);
+    char* dot = strrchr(slash + 1, '.');
     if (dot) *dot = 0;
-    _snprintf_s(g_iniPath, _TRUNCATE, "%s.ini", modPath);
+    // Relative to plugin location; never continue with truncated paths.
+    if (_snprintf_s(g_iniPath, _TRUNCATE, "%s.ini", modPath) < 0 ||
+        _snprintf_s(g_gameObjDir, _TRUNCATE, "%s\\OrcOutFit\\Objects", moduleDir) < 0 ||
+        _snprintf_s(g_gameWeaponsDir, _TRUNCATE, "%s\\OrcOutFit\\Weapons", moduleDir) < 0 ||
+        _snprintf_s(g_gameWeaponGunsDir, _TRUNCATE, "%s\\OrcOutFit\\Weapons\\Guns", moduleDir) < 0 ||
+        _snprintf_s(g_gameWeaponGunsNickDir, _TRUNCATE, "%s\\OrcOutFit\\Weapons\\GunsNick", moduleDir) < 0 ||
+        _snprintf_s(g_gameSkinDir, _TRUNCATE, "%s\\OrcOutFit\\Skins", moduleDir) < 0 ||
+        _snprintf_s(g_gameTextureDir, _TRUNCATE, "%s\\OrcOutFit\\Skins\\Textures", moduleDir) < 0)
+        return false;
     OrcLogReloadFromIni(g_iniPath);
-    // Relative to plugin location (modloader-friendly):
-    _snprintf_s(g_gameObjDir, _TRUNCATE, "%s\\OrcOutFit\\Objects", moduleDir);
-    _snprintf_s(g_gameWeaponsDir, _TRUNCATE, "%s\\OrcOutFit\\Weapons", moduleDir);
-    _snprintf_s(g_gameWeaponGunsDir, _TRUNCATE, "%s\\OrcOutFit\\Weapons\\Guns", moduleDir);
-    _snprintf_s(g_gameWeaponGunsNickDir, _TRUNCATE, "%s\\OrcOutFit\\Weapons\\GunsNick", moduleDir);
-    _snprintf_s(g_gameSkinDir, _TRUNCATE, "%s\\OrcOutFit\\Skins", moduleDir);
-    _snprintf_s(g_gameTextureDir, _TRUNCATE, "%s\\OrcOutFit\\Skins\\Textures", moduleDir);
-
     std::srand(static_cast<unsigned>(GetTickCount()));
+    return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -273,96 +278,73 @@ static bool g_weaponTypesReady = false;
 static bool g_pedDatHookInstalled = false;
 static int(__cdecl* g_LoadPedObject_Orig)(const char* line) = nullptr;
 std::vector<std::string> g_pedModelNameById; // modelId -> name
-static std::vector<std::string> g_pedDatTxdById; // modelId -> txd
-
-// CPed::AddWeaponModel / RemoveWeaponModel — GTA SA 1.0 US (plugin-sdk).
-// Held weapon mesh is created here; hooking aligns replacement timing with the engine (SA:MP friendly).
-static bool g_pedWeaponModelHooksInstalled = false;
-using AddWeaponModel_t = void(__thiscall*)(CPed*, int);
-using RemoveWeaponModel_t = void(__thiscall*)(CPed*, int);
-static AddWeaponModel_t g_AddWeaponModel_Orig = nullptr;
-static RemoveWeaponModel_t g_RemoveWeaponModel_Orig = nullptr;
-
-static bool IsUsablePedIdeName(const char* name) {
-    return name && name[0] && _stricmp(name, "null") != 0;
-}
-
-static void StorePedObjectNamesByModelId(int modelId, const char* dff, const char* txd) {
-    if (modelId < 0)
-        return;
-    if (IsUsablePedIdeName(dff)) {
-        if ((int)g_pedModelNameById.size() <= modelId)
-            g_pedModelNameById.resize(modelId + 1);
-        g_pedModelNameById[(size_t)modelId] = dff;
-    }
-    if (IsUsablePedIdeName(txd)) {
-        if ((int)g_pedDatTxdById.size() <= modelId)
-            g_pedDatTxdById.resize(modelId + 1);
-        g_pedDatTxdById[(size_t)modelId] = txd;
-    }
-}
 
 static int __cdecl LoadPedObject_Detour(const char* line) {
-    int modelId = 0;
-    if (g_LoadPedObject_Orig) modelId = g_LoadPedObject_Orig(line);
+    const int modelId = g_LoadPedObject_Orig ? g_LoadPedObject_Orig(line) : -1;
+    if (!line || modelId < 0 || modelId >= CModelInfo::ms_modelInfoCount)
+        return modelId;
 
-    // SA `LoadPedObject` line is processed as:
-    //   "<modelId> <dffName> <txdName> ..."  e.g. "235 SWMORI SWMORI CIVMALE ..."
-    if (!line) return modelId;
-    const char* p = line;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    char* endNum = nullptr;
-    const long parsedId = strtol(p, &endNum, 10);
-    const int idFromLine = (endNum != p && parsedId >= 0 && parsedId <= 30000) ? (int)parsedId : -1;
-    const int resolvedId = (idFromLine >= 0) ? idFromLine : modelId;
-    if (resolvedId < 0) return modelId;
-
+    // The verified native loader returns the parsed model ID. Never cache an
+    // incomplete/contradictory line or use an unrelated ID as a fallback.
+    const std::string_view input(line);
+    size_t start = input.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos)
+        return modelId;
+    size_t next = input.find_first_of(" \t\r\n", start);
+    if (next == std::string_view::npos)
+        return modelId;
+    int parsedId = -1;
+    const auto parsed = std::from_chars(input.data() + start, input.data() + next, parsedId);
+    if (parsed.ec != std::errc{} || parsed.ptr != input.data() + next || parsedId != modelId)
+        return modelId;
+    start = input.find_first_not_of(" \t", next);
+    if (start == std::string_view::npos)
+        return modelId;
+    next = input.find_first_of(" \t\r\n", start);
+    if (next == std::string_view::npos || next == start || next - start >= 64)
+        return modelId;
+    const auto name = input.substr(start, next - start);
     char dff[64] = {};
-    char txd[64] = {};
-    p = endNum;
-    while (*p == ' ' || *p == '\t') ++p;
-    int di = 0;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && di < (int)sizeof(dff) - 1)
-        dff[di++] = *p++;
-    dff[di] = 0;
-    while (*p == ' ' || *p == '\t') ++p;
-    int ti = 0;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && ti < (int)sizeof(txd) - 1)
-        txd[ti++] = *p++;
-    txd[ti] = 0;
+    memcpy(dff, name.data(), name.size());
+    if (_stricmp(dff, "null") == 0)
+        return modelId;
 
-    StorePedObjectNamesByModelId(resolvedId, dff, txd);
+    if (g_pedModelNameById.size() <= static_cast<size_t>(modelId))
+        g_pedModelNameById.resize(static_cast<size_t>(modelId) + 1);
+    g_pedModelNameById[static_cast<size_t>(modelId)] = dff;
     return modelId;
 }
 
 static void EnsurePedDatHookInstalled() {
     if (g_pedDatHookInstalled) return;
-    g_pedDatHookInstalled = true;
-    g_pedModelNameById.clear();
-    g_pedModelNameById.resize(1000); // grows on demand
-    // The stock peds.ide uses "null" for CJ. player.dff is in gta3.img;
-    // a real IDE name still takes precedence when LoadPedObject sees one.
-    g_pedModelNameById[MODEL_PLAYER] = "player";
-    OrcLogInfo("ped name cache: model %d fallback DFF=player", MODEL_PLAYER);
-    g_pedDatTxdById.clear();
-    g_pedDatTxdById.resize(1000); // grows on demand
+    if (g_pedModelNameById.empty()) {
+        g_pedModelNameById.resize(1000);
+        // The stock peds.ide uses "null" for CJ; player.dff is in gta3.img.
+        g_pedModelNameById[MODEL_PLAYER] = "player";
+        OrcLogInfo("ped name cache: model %d fallback DFF=player", MODEL_PLAYER);
+    }
 
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
         OrcLogError("LoadPedObject hook: MH_Initialize -> %s", MH_StatusToString(st));
         return;
     }
-    if (MH_CreateHook(reinterpret_cast<void*>(0x5B7420),
-                      reinterpret_cast<void*>(&LoadPedObject_Detour),
-                      reinterpret_cast<void**>(&g_LoadPedObject_Orig)) != MH_OK) {
-        OrcLogError("LoadPedObject hook: MH_CreateHook failed");
+    void* target = reinterpret_cast<void*>(0x5B7420);
+    st = MH_CreateHook(target, reinterpret_cast<void*>(&LoadPedObject_Detour),
+                       reinterpret_cast<void**>(&g_LoadPedObject_Orig));
+    if (st != MH_OK) {
+        OrcLogError("LoadPedObject hook: MH_CreateHook -> %s", MH_StatusToString(st));
         return;
     }
-    st = MH_EnableHook(reinterpret_cast<void*>(0x5B7420));
-    if (st != MH_OK)
+    st = MH_EnableHook(target);
+    if (st != MH_OK) {
         OrcLogError("LoadPedObject hook: MH_EnableHook -> %s", MH_StatusToString(st));
-    else
-        OrcLogInfo("LoadPedObject hook installed (0x5B7420)");
+        if (MH_RemoveHook(target) == MH_OK)
+            g_LoadPedObject_Orig = nullptr;
+        return;
+    }
+    g_pedDatHookInstalled = true;
+    OrcLogInfo("LoadPedObject hook installed (0x5B7420)");
 }
 
 const char* OrcTryGetPedModelNameById(int modelId) {
@@ -539,19 +521,20 @@ static void SetupDefaults() {
 }
 
 static void ReadSectionFromIni(WeaponCfg& c, const char* section, const OrcIniDocument& doc) {
-    auto F = [&](const char* key, float def) -> float {
-        const std::string s = doc.GetString(section, key, "");
-        return OrcIniFiniteFloat(s, def);
+    auto F = [&](const char* key, float def, float low, float high) -> float {
+        return OrcIniBoundedFloat(doc.GetString(section, key, ""), def, low, high);
     };
     c.enabled = doc.GetInt(section, "Enabled", c.enabled ? 1 : 0) != 0;
-    c.boneId = doc.GetInt(section, "Bone", c.boneId);
-    c.x = F("OffsetX", c.x);
-    c.y = F("OffsetY", c.y);
-    c.z = F("OffsetZ", c.z);
-    c.rx = F("RotationX", c.rx / D2R) * D2R;
-    c.ry = F("RotationY", c.ry / D2R) * D2R;
-    c.rz = F("RotationZ", c.rz / D2R) * D2R;
-    const float scale = F("Scale", c.scale);
+    const int bone = doc.GetInt(section, "Bone", c.boneId);
+    if (bone >= 0 && bone <= 1000)
+        c.boneId = bone;
+    c.x = F("OffsetX", c.x, -100.0f, 100.0f);
+    c.y = F("OffsetY", c.y, -100.0f, 100.0f);
+    c.z = F("OffsetZ", c.z, -100.0f, 100.0f);
+    c.rx = F("RotationX", c.rx / D2R, -1000.0f / D2R, 1000.0f / D2R) * D2R;
+    c.ry = F("RotationY", c.ry / D2R, -1000.0f / D2R, 1000.0f / D2R) * D2R;
+    c.rz = F("RotationZ", c.rz / D2R, -1000.0f / D2R, 1000.0f / D2R) * D2R;
+    const float scale = F("Scale", c.scale, 0.0f, 1000.0f);
     if (scale > 0.0f)
         c.scale = scale;
 }
@@ -693,29 +676,7 @@ static float ReadIniFloat(const char* section, const char* key, float fallback, 
 }
 
 static int ParseActivationVk(const char* text) {
-    if (!text || !text[0]) return VK_F7;
-    if (!lstrcmpiA(text, "F1")) return VK_F1;
-    if (!lstrcmpiA(text, "F2")) return VK_F2;
-    if (!lstrcmpiA(text, "F3")) return VK_F3;
-    if (!lstrcmpiA(text, "F4")) return VK_F4;
-    if (!lstrcmpiA(text, "F5")) return VK_F5;
-    if (!lstrcmpiA(text, "F6")) return VK_F6;
-    if (!lstrcmpiA(text, "F7")) return VK_F7;
-    if (!lstrcmpiA(text, "F8")) return VK_F8;
-    if (!lstrcmpiA(text, "F9")) return VK_F9;
-    if (!lstrcmpiA(text, "F10")) return VK_F10;
-    if (!lstrcmpiA(text, "F11")) return VK_F11;
-    if (!lstrcmpiA(text, "F12")) return VK_F12;
-
-    if (text[1] == '\0') {
-        const char c = text[0];
-        if (c >= 'A' && c <= 'Z') return c;
-        if (c >= 'a' && c <= 'z') return c - ('a' - 'A');
-        if (c >= '0' && c <= '9') return c;
-    }
-    const int vk = atoi(text);
-    if (vk >= 1 && vk <= 255) return vk;
-    return VK_F7;
+    return OrcParseActivationKey(text ? text : "", VK_F7);
 }
 
 static const char* ActivationVkToIni(int vk) {
@@ -857,8 +818,7 @@ OrcMainIniLoadResult LoadConfig() {
     const OrcUiLanguage v_orcUiLanguage = OrcParseLanguage(ini.GetString("Main", "Language", "ru").c_str());
     const int v_activationVk = ParseActivationVk(ini.GetString("Main", "ActivationKey", "F7").c_str());
     std::string v_toggleCommand = ini.GetString("Main", "Command", "/orcoutfit");
-    if (v_renderAllPedsRadius < 5.0f)
-        v_renderAllPedsRadius = 5.0f;
+    v_renderAllPedsRadius = ClampConfigFloat(v_renderAllPedsRadius, 5.0f, 500.0f, 80.0f);
     const bool v_weaponReplacementEnabled = ini.GetInt("Features", "WeaponReplacement", 1) != 0;
     const bool v_weaponReplacementOnBody = ini.GetInt("Features", "WeaponReplacementOnBody", 1) != 0;
     const bool v_weaponReplacementInHands = ini.GetInt("Features", "WeaponReplacementInHands", 1) != 0;
@@ -948,14 +908,10 @@ OrcMainIniLoadResult LoadConfig() {
     g_weaponTextureStandardRemap = v_weaponTextureStandardRemap;
     g_weaponHudIconFromGunsTxd = v_weaponHudIconFromGunsTxd;
     g_weaponCustomSounds = v_weaponCustomSounds;
-    g_weaponCustomSoundGain = std::isfinite(v_weaponCustomSoundGain) ? std::max(0.0f, v_weaponCustomSoundGain) : 1.0f;
-    g_weaponCustomSoundDistantThreshold = std::isfinite(v_weaponCustomSoundDistantThreshold)
-        ? std::max(1.0f, v_weaponCustomSoundDistantThreshold)
-        : 50.0f;
+    g_weaponCustomSoundGain = ClampConfigFloat(v_weaponCustomSoundGain, 0.0f, 3.0f, 1.0f);
+    g_weaponCustomSoundDistantThreshold = ClampConfigFloat(v_weaponCustomSoundDistantThreshold, 1.0f, 200.0f, 50.0f);
     g_weaponCustomSoundMaxAlternatives = v_weaponCustomSoundMaxAlternatives;
-    g_weaponCustomSoundDistantGain = std::isfinite(v_weaponCustomSoundDistantGain)
-        ? std::max(0.0f, v_weaponCustomSoundDistantGain)
-        : 0.0f;
+    g_weaponCustomSoundDistantGain = ClampConfigFloat(v_weaponCustomSoundDistantGain, 0.0f, 3.0f, 0.0f);
     g_heldPoseDebug = v_heldPoseDebug;
     g_heldWeaponTrace = v_heldWeaponTrace;
     g_heldWeaponStatusIntervalMs = v_heldWeaponStatusIntervalMs;
@@ -1336,7 +1292,7 @@ std::string GetPedStdSkinDffName(CPed* ped) {
         auto* pl = reinterpret_cast<CPlayerPed*>(ped);
         CPlayerInfo* pi = pl->GetPlayerInfoForThisPlayerPed();
         if (pi && pi->m_szSkinName[0])
-            return std::string(pi->m_szSkinName);
+            return std::string(pi->m_szSkinName, strnlen_s(pi->m_szSkinName, sizeof(pi->m_szSkinName)));
     }
     return {};
 }
@@ -1558,7 +1514,7 @@ const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
             return;
         OrcLogInfoThrottled(logId, 5000u,
             "held pose: source=%s pedRef=%d wt=%d secondary=%d detail=%s replKey=%s liveAct=%d liveForced=%d liveWt=%d liveKey=%s en=%d xyz=%.3f %.3f %.3f rot=%.2f %.2f %.2f sc=%.3f",
-            source ? source : "-", CPools::GetPedRef(ped), wt, secondary ? 1 : 0, detail ? detail : "-",
+            source ? source : "-", OrcSafeGetPedRef(ped), wt, secondary ? 1 : 0, detail ? detail : "-",
             (replKey && replKey[0]) ? replKey : "-", g_livePreviewHeldActive ? 1 : 0,
             g_livePreviewHeldCustomForceActive ? 1 : 0, g_livePreviewHeldCustomWeaponType,
             g_livePreviewHeldCustomKey.empty() ? "-" : g_livePreviewHeldCustomKey.c_str(),
@@ -1594,7 +1550,7 @@ const HeldWeaponPoseCfg& GetHeldPoseForPed(CPed* ped, int wt, bool secondary,
                 if (g_heldPoseDebug && g_orcLogLevel >= OrcLogLevel::Info) {
                     OrcLogInfoThrottled(970, 5000u,
                         "held pose: live custom forced but key missing -> runtime fallback pedRef=%d wt=%d key=%s",
-                        CPools::GetPedRef(ped), wt, g_livePreviewHeldCustomKey.c_str());
+                        OrcSafeGetPedRef(ped), wt, g_livePreviewHeldCustomKey.c_str());
                 }
             }
         }
@@ -1855,15 +1811,21 @@ bool SaveAllWeaponsToIniFile(const char* iniPath, const std::vector<WeaponCfg>& 
             const auto& c1 = (*heldCustom1)[(size_t)wt];
             const auto& c2 = (*heldCustom2)[(size_t)wt];
             for (const auto& kv : c1) {
-                char sec[256];
-                _snprintf_s(sec, _TRUNCATE, "Weapon%d.Custom.%s", wt, kv.first.c_str());
-                AppendWeaponSectionTextPartial(text, sec, w1[(size_t)wt], &kv.second, false, true);
+                const std::string sec = "Weapon" + std::to_string(wt) + ".Custom." + kv.first;
+                if (!OrcIniSafeSectionName(sec)) {
+                    OrcLogError("SaveAllWeaponsToIniFile: invalid custom section name");
+                    return false;
+                }
+                AppendWeaponSectionTextPartial(text, sec.c_str(), w1[(size_t)wt], &kv.second, false, true);
                 anyWeaponSection = true;
             }
             for (const auto& kv : c2) {
-                char sec[256];
-                _snprintf_s(sec, _TRUNCATE, "Weapon%d_2.Custom.%s", wt, kv.first.c_str());
-                AppendWeaponSectionTextPartial(text, sec, w2[(size_t)wt], &kv.second, false, true);
+                const std::string sec = "Weapon" + std::to_string(wt) + "_2.Custom." + kv.first;
+                if (!OrcIniSafeSectionName(sec)) {
+                    OrcLogError("SaveAllWeaponsToIniFile: invalid custom section name");
+                    return false;
+                }
+                AppendWeaponSectionTextPartial(text, sec.c_str(), w2[(size_t)wt], &kv.second, false, true);
                 anyWeaponSection = true;
             }
         }
@@ -1957,7 +1919,10 @@ static void CollectNearbyPeds(CPlayerPed* player, std::vector<CPed*>& outPeds) {
     if (!player || (!g_renderAllPedsWeapons && !g_renderAllPedsObjects) || !CPools::ms_pPedPool)
         return;
 
-    const int poolSize = CPools::ms_pPedPool->m_nSize;
+    const auto* pool = CPools::ms_pPedPool;
+    if (!pool->m_pObjects || !pool->m_byteMap || pool->m_nSize <= 0)
+        return;
+    const int poolSize = pool->m_nSize;
     if (poolSize > 0 && outPeds.capacity() < static_cast<size_t>(poolSize))
         outPeds.reserve(static_cast<size_t>(poolSize));
     const CVector& playerPos = player->GetPosition();
@@ -2040,6 +2005,33 @@ static void SyncWeaponBodyCaches(CPlayerPed* player,
 
 static const char* g_attachmentScenePhase = "idle";
 
+// RenderWare callbacks can be supplied by another ASI. Isolate each state
+// update so one failure does not prevent restoration of the remaining states.
+static bool TrySetAttachmentRenderState(RwRenderState state, int value) {
+    __try {
+        return RwRenderStateSet(state, reinterpret_cast<void*>(value)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SetAttachmentBaseRenderStates(int cull, int zt, int zw, int shade, int fog) {
+    bool ok = TrySetAttachmentRenderState(rwRENDERSTATECULLMODE, cull);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATEZTESTENABLE, zt);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATEZWRITEENABLE, zw);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATESHADEMODE, shade);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATEFOGENABLE, fog);
+    return ok;
+}
+
+static bool SetAttachmentBlendRenderStates(int vertexAlpha, int srcBlend, int dstBlend, int alphaRef) {
+    bool ok = TrySetAttachmentRenderState(rwRENDERSTATEVERTEXALPHAENABLE, vertexAlpha);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATESRCBLEND, srcBlend);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATEDESTBLEND, dstBlend);
+    ok &= TrySetAttachmentRenderState(rwRENDERSTATEALPHATESTFUNCTIONREF, alphaRef);
+    return ok;
+}
+
 static void RenderAttachmentScene(CPlayerPed* player,
     const std::vector<CPed*>& nearbyPeds,
     bool renderBodyWeapons,
@@ -2082,14 +2074,14 @@ static void RenderAttachmentScene(CPlayerPed* player,
         return;
     }
 
-    int v;
+    bool canRender = true;
     __try {
         g_attachmentScenePhase = "rwStateSetup";
-        v = rwCULLMODECULLBACK;  RwRenderStateSet(rwRENDERSTATECULLMODE,     reinterpret_cast<void*>(v));
-        v = TRUE;                RwRenderStateSet(rwRENDERSTATEZTESTENABLE,  reinterpret_cast<void*>(v));
-        v = TRUE;                RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, reinterpret_cast<void*>(v));
-        v = rwSHADEMODEGOURAUD;  RwRenderStateSet(rwRENDERSTATESHADEMODE,    reinterpret_cast<void*>(v));
-        v = FALSE;               RwRenderStateSet(rwRENDERSTATEFOGENABLE,    reinterpret_cast<void*>(v));
+        if (!SetAttachmentBaseRenderStates(rwCULLMODECULLBACK, TRUE, TRUE, rwSHADEMODEGOURAUD, FALSE)) {
+            OrcLogInfoThrottled(966, 2000, "attachment scene: unable to set D3D render state");
+            if (renderObjects) OrcObjectsFinalizeFrame(objectUsed);
+            __leave;
+        }
 
         if (renderBodyWeapons) {
             g_attachmentScenePhase = "weaponBody";
@@ -2107,15 +2099,9 @@ static void RenderAttachmentScene(CPlayerPed* player,
                 }
             } __finally {
                 // A failed foreign atomic/pipeline must not poison the following object/skin draws.
-                v = rwCULLMODECULLBACK;  RwRenderStateSet(rwRENDERSTATECULLMODE,     reinterpret_cast<void*>(v));
-                v = TRUE;                RwRenderStateSet(rwRENDERSTATEZTESTENABLE,  reinterpret_cast<void*>(v));
-                v = TRUE;                RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, reinterpret_cast<void*>(v));
-                v = rwSHADEMODEGOURAUD;  RwRenderStateSet(rwRENDERSTATESHADEMODE,    reinterpret_cast<void*>(v));
-                v = FALSE;               RwRenderStateSet(rwRENDERSTATEFOGENABLE,    reinterpret_cast<void*>(v));
-                RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, reinterpret_cast<void*>(oldVertexAlpha));
-                RwRenderStateSet(rwRENDERSTATESRCBLEND,          reinterpret_cast<void*>(oldSrcBlend));
-                RwRenderStateSet(rwRENDERSTATEDESTBLEND,         reinterpret_cast<void*>(oldDstBlend));
-                RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, reinterpret_cast<void*>(oldAlphaRef));
+                canRender = SetAttachmentBaseRenderStates(rwCULLMODECULLBACK, TRUE, TRUE, rwSHADEMODEGOURAUD, FALSE);
+                canRender &= SetAttachmentBlendRenderStates(oldVertexAlpha, oldSrcBlend, oldDstBlend, oldAlphaRef);
+
             }
             OrcLogInfoThrottled(496u,
                 5000u,
@@ -2123,7 +2109,10 @@ static void RenderAttachmentScene(CPlayerPed* player,
                 rendered);
         }
 
-        if (renderObjects) {
+        if (renderObjects && !canRender) {
+            OrcLogInfoThrottled(966, 2000, "attachment scene: unable to restore intermediate D3D render state");
+            OrcObjectsFinalizeFrame(objectUsed);
+        } else if (renderObjects) {
             g_attachmentScenePhase = "objectsLocal";
             OrcObjectsRenderLocalPlayer(player, objectUsed);
             if (g_renderAllPedsObjects) {
@@ -2138,15 +2127,11 @@ static void RenderAttachmentScene(CPlayerPed* player,
         g_attachmentScenePhase = "rwStateRestore";
         // `OnDrawingEvent` catches SEH outside this function. Restore the states before control reaches that catch;
         // otherwise one bad DFF or stale RW pointer poisons all later weapon/ped lighting in the frame.
-        RwRenderStateSet(rwRENDERSTATECULLMODE,     reinterpret_cast<void*>(oldCull));
-        RwRenderStateSet(rwRENDERSTATEZTESTENABLE,  reinterpret_cast<void*>(oldZT));
-        RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, reinterpret_cast<void*>(oldZW));
-        RwRenderStateSet(rwRENDERSTATESHADEMODE,    reinterpret_cast<void*>(oldShade));
-        RwRenderStateSet(rwRENDERSTATEFOGENABLE,    reinterpret_cast<void*>(oldFog));
-        RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, reinterpret_cast<void*>(oldVertexAlpha));
-        RwRenderStateSet(rwRENDERSTATESRCBLEND,          reinterpret_cast<void*>(oldSrcBlend));
-        RwRenderStateSet(rwRENDERSTATEDESTBLEND,         reinterpret_cast<void*>(oldDstBlend));
-        RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, reinterpret_cast<void*>(oldAlphaRef));
+        bool restored = SetAttachmentBaseRenderStates(oldCull, oldZT, oldZW, oldShade, oldFog);
+        restored &= SetAttachmentBlendRenderStates(oldVertexAlpha, oldSrcBlend, oldDstBlend, oldAlphaRef);
+        if (!restored)
+            OrcLogInfoThrottled(966, 2000, "attachment scene: unable to restore one or more D3D render states");
+
     }
     g_attachmentScenePhase = "idle";
 }
@@ -2216,7 +2201,7 @@ static void InstallWorldAttachmentHook() {
     constexpr BYTE expected[] = {0xD9, 0x05, 0x2C, 0x13, 0xC8, 0x00};
     void* target = reinterpret_cast<void*>(address);
     if (GetModuleHandleW(nullptr) != reinterpret_cast<HMODULE>(0x400000) ||
-        std::memcmp(target, expected, sizeof(expected)) != 0) {
+        !ShutdownGuardEntryMatches(target, expected, sizeof(expected))) {
         OrcLogError("world attachments: RenderScene entry differs from GTA SA 1.0 US; body weapons disabled");
         return;
     }
@@ -2238,6 +2223,7 @@ static void InstallWorldAttachmentHook() {
 }
 
 static void OnInitRw() {
+    if (g_orcRuntimeShuttingDown) return;
     // SilentPatch 1.1.34 binds the menu flag through the instruction operand at 0x53E9AD.
     // Stabilize that binding before a generated inline CALL can be misread as a pointer.
     (void)OrcSilentPatchCompatPoll();
@@ -2251,11 +2237,13 @@ static void OnDrawingEvent();
 static void OnPedRenderBefore(CPed* ped);
 static void OnPedRenderAfter(CPed*);
 static void OnD3dLost() {
+    if (g_orcRuntimeShuttingDown) return;
     OrcRestoreWeaponTextureOverrides();
     OrcTextureRemapRestoreAll();
     overlay::OnResetBefore();
 }
 static void OnD3dReset() {
+    if (g_orcRuntimeShuttingDown) return;
     OrcRestoreWeaponTextureOverrides();
     OrcTextureRemapRestoreAll();
     overlay::OnResetAfter();
@@ -2593,6 +2581,7 @@ static void UpdateGameFrame(bool drawingFallback) {
 }
 
 static void OnShutdownRw() {
+    if (g_orcRuntimeShuttingDown) return;
     g_orcRuntimeShuttingDown = true;
     FlushPendingMainIniSaveForce();
     OrcWeaponSkinPresetAsyncShutdown();
@@ -2656,7 +2645,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             return TRUE;
         g_module = module;
         DisableThreadLibraryCalls(module);
-        LogInit();
+        if (!LogInit()) {
+            g_enabled = false;
+            g_orcRuntimeShuttingDown = true;
+            OutputDebugStringA("[OrcOutFit] Plugin path unavailable or too long; hooks not installed.\n");
+            return TRUE;
+        }
         OrcLogInfo("DllMain PROCESS_ATTACH build=%s %s weaponRuntime=%s ini=%s", __DATE__, __TIME__,
             OrcWeaponRuntimeCompileStamp(), g_iniPath);
         // Hook before first drawing frame: `LoadWeaponObject` runs during boot weapon IDE loading.
