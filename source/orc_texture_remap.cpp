@@ -1,4 +1,5 @@
 #include "orc_texture_remap.h"
+#include "orc_rw_texture_override.h"
 
 #include "plugin.h"
 #include "common.h"
@@ -175,6 +176,7 @@ struct PedTextureRemapState {
     unsigned int nickBindingRevision = 0;
     unsigned int nickMode = 0;
     DWORD nickCheckedAt = 0;
+    DWORD nickBindingRetryAt = 0;
     bool nickPolled = false;
     char nick[32] = {};
     std::string autoNickLogKey;
@@ -182,6 +184,7 @@ struct PedTextureRemapState {
     int totalRemapTextures = 0;
     int totalAutoNickTextures = 0;
     bool assetScanFailed = false;
+    DWORD assetScanRetryAt = 0;
     std::vector<TextureRemapGeometryRef> geometries;
     std::vector<TextureRemapMaterialBinding> materials;
     std::array<TextureRemapSlotState, kTextureRemapLimit> slots;
@@ -190,12 +193,6 @@ struct PedTextureRemapState {
 struct PedTextureRemapCache {
     PedTextureRemapState base;
     std::unordered_map<int, PedTextureRemapState> replacements;
-};
-
-struct TextureRemapRestoreEntry {
-    RpMaterial* material;
-    RwTexture* original;
-    RwTexture* replacement;
 };
 
 using FindTxdTextureFn = RwTexture*(__cdecl*)(const char*);
@@ -218,9 +215,11 @@ static std::unordered_map<std::string, OrcSequentialPickState> g_textureRemapSeq
 static std::unordered_map<std::string, int> g_textureRemapSequentialAssignments;
 static std::unordered_map<std::string, OrcRandomNoRepeatPickState> g_textureRemapNoRepeatStates;
 static std::unordered_map<std::string, int> g_textureRemapNoRepeatAssignments;
-static std::vector<TextureRemapRestoreEntry> g_textureRemapRestoreEntries;
+static std::vector<OrcRwTextureOverride> g_textureRemapRestoreEntries;
 static std::vector<size_t> g_textureRemapRestoreScopes;
 static std::unordered_map<std::string, std::vector<TextureRemapNickBinding>> g_textureRemapNickBindingsByDff;
+static std::unordered_map<std::string, DWORD> g_textureRemapNickRetryByDff;
+static constexpr DWORD kNickBindingRetryMs = 2000u;
 
 static TxdDef* GetTxdDefByIndex(int txdIndex) {
     auto* pool = CTxdStore::ms_pTxdPool;
@@ -273,7 +272,8 @@ static void ReleaseAdditionalTextureRemapTxds() {
 }
 
 void OrcTextureRemapRefreshAdditionalTxds() {
-    if (!CTxdStore::ms_pTxdPool || OrcIsRuntimeShuttingDown())
+    auto* pool = CTxdStore::ms_pTxdPool;
+    if (!pool || !pool->m_pObjects || !pool->m_byteMap || OrcIsRuntimeShuttingDown())
         return;
 
     const int previousHandsSlot = g_gangHandsTxd.slot;
@@ -320,7 +320,8 @@ static RwTexture* __cdecl FindTxdTextureWithSharedSkins(const char* name) {
 }
 
 static RwTexture* ResolveGangHandTexture(CPed* ped, RwTexDictionary* hands) {
-    if (!ped || ped->m_nModelIndex < 0)
+    if (!ped || !CModelInfo::ms_modelInfoPtrs || ped->m_nModelIndex < 0
+        || ped->m_nModelIndex >= CModelInfo::ms_modelInfoCount)
         return nullptr;
     CBaseModelInfo* mi = CModelInfo::GetModelInfo(ped->m_nModelIndex);
     if (!mi || mi->GetModelType() != MODEL_INFO_PED)
@@ -422,10 +423,13 @@ static void __fastcall RenderHandWithSkinTexture(CHandObject* hand, void*) {
 static void InstallTextureRemapHook(uintptr_t address, void* hook, void** original, const char* label) {
     void* target = reinterpret_cast<void*>(address);
     MH_STATUS st = MH_CreateHook(target, hook, original);
-    if (st == MH_OK)
+    if (st == MH_OK || (st == MH_ERROR_ALREADY_CREATED && *original)) {
         st = MH_EnableHook(target);
-    if (st != MH_OK)
-        OrcLogError("texture remap: %s hook -> %s", label, MH_StatusToString(st));
+        if (st == MH_OK || st == MH_ERROR_ENABLED) return;
+        const MH_STATUS removed = MH_RemoveHook(target);
+        if (removed == MH_OK || removed == MH_ERROR_NOT_CREATED) *original = nullptr;
+    }
+    OrcLogError("texture remap: %s hook -> %s", label, MH_StatusToString(st));
 }
 
 void OrcTextureRemapInstallHooks() {
@@ -566,13 +570,14 @@ static void ReleaseTextureRemapStateAssignments(const PedTextureRemapState& stat
 
 static bool TextureRemapPedPointerAlive(uintptr_t pedPtr) {
     auto* pool = CPools::ms_pPedPool;
-    if (!pedPtr || !pool)
+    if (!pedPtr || !pool || !pool->m_pObjects || !pool->m_byteMap || pool->m_nSize <= 0)
         return true;
     __try {
         const uintptr_t first = reinterpret_cast<uintptr_t>(pool->m_pObjects);
         const unsigned int stride = pool->GetObjectSize();
+        if (pedPtr < first || !stride) return false;
         const uintptr_t offset = pedPtr - first;
-        return pedPtr >= first && offset % stride == 0 && offset / stride < static_cast<unsigned int>(pool->m_nSize) &&
+        return offset % stride == 0 && offset / stride < static_cast<unsigned int>(pool->m_nSize) &&
             pool->GetAt(static_cast<int>(offset / stride)) == reinterpret_cast<CPed*>(pedPtr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return true;
@@ -724,17 +729,29 @@ static int ParseTextureRemapBindingId(const std::string& section) {
     return parsed.ec == std::errc{} && parsed.ptr == end && id >= 0 ? id : -1;
 }
 
-static void LoadTextureRemapNickBindingsForDff(const char* dffName, int modelId) {
+static bool LoadTextureRemapNickBindingsForDff(const char* dffName, int modelId) {
     const std::string key = TextureRemapDffKey(dffName, modelId);
     if (g_textureRemapNickBindingsByDff.find(key) != g_textureRemapNickBindingsByDff.end())
-        return;
+        return true;
+    const DWORD now = GetTickCount();
+    const auto retry = g_textureRemapNickRetryByDff.find(key);
+    if (retry != g_textureRemapNickRetryByDff.end() && static_cast<LONG>(now - retry->second) < 0)
+        return false;
 
     std::vector<TextureRemapNickBinding> bindings;
     const std::string path = TextureRemapIniPathForDff(dffName, modelId);
-    DWORD attr = GetFileAttributesA(path.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        const OrcIniDocument* docPtr = OrcIniCacheGet(path.c_str());
-        if (docPtr && docPtr->IsLoaded()) {
+    const DWORD attr = GetFileAttributesA(path.c_str());
+    const DWORD error = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    const bool missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    if (!missing) {
+        const OrcIniDocument* docPtr = attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)
+            ? OrcIniCacheGet(path.c_str()) : nullptr;
+        if (!docPtr || !docPtr->IsLoaded()) {
+            g_textureRemapNickRetryByDff[key] = now + kNickBindingRetryMs;
+            OrcLogInfoThrottled(681, 5000u, "texture remap: binding INI temporarily unavailable: %s", path.c_str());
+            return false;
+        }
+        {
             const OrcIniDocument& doc = *docPtr;
             std::vector<std::string> sections;
             doc.GetAllSectionNames(sections);
@@ -778,7 +795,9 @@ static void LoadTextureRemapNickBindingsForDff(const char* dffName, int modelId)
         }
     }
 
+    g_textureRemapNickRetryByDff.erase(key);
     g_textureRemapNickBindingsByDff.insert_or_assign(key, std::move(bindings));
+    return true;
 }
 
 static bool ApplyTextureRemapNickBindingToState(PedTextureRemapState& state, const TextureRemapNickBinding& binding) {
@@ -822,7 +841,10 @@ static bool TryApplyTextureRemapManualNickBindingForDff(
         return false;
 
     const std::string key = TextureRemapDffKey(dff, state.modelId);
-    LoadTextureRemapNickBindingsForDff(dff, state.modelId);
+    if (!LoadTextureRemapNickBindingsForDff(dff, state.modelId)) {
+        state.nickBindingRetryAt = GetTickCount() + kNickBindingRetryMs;
+        return false;
+    }
     auto it = g_textureRemapNickBindingsByDff.find(key);
     if (it == g_textureRemapNickBindingsByDff.end())
         return false;
@@ -919,11 +941,14 @@ static void ApplyTextureRemapNickBinding(CPed* ped, PedTextureRemapState& state)
     } else {
         state.nickPolled = false;
     }
+    const bool retryDue = state.nickBindingRetryAt &&
+        static_cast<LONG>(GetTickCount() - state.nickBindingRetryAt) >= 0;
     if (state.nickMode == mode && state.nickBindingRevision == g_textureRemapNickBindingRevision &&
-        std::strcmp(state.nick, nick) == 0) {
+        std::strcmp(state.nick, nick) == 0 && !retryDue) {
         return;
     }
 
+    state.nickBindingRetryAt = 0;
     state.nickMode = mode;
     state.nickBindingRevision = g_textureRemapNickBindingRevision;
     std::memcpy(state.nick, nick, sizeof(nick));
@@ -1134,6 +1159,7 @@ static void ScanTextureRemaps(PedTextureRemapState& state) {
     TextureRemapMaterialScan scan{{}, {}, state.geometries};
     if (!ScanTextureRemapAssets(state.clump, state.dictionary, textures, scan)) {
         state.assetScanFailed = true;
+        state.assetScanRetryAt = GetTickCount() + 2000u;
         return;
     }
 
@@ -1158,7 +1184,7 @@ static void ScanTextureRemaps(PedTextureRemapState& state) {
 
 static bool TextureRemapTopologyMatches(const PedTextureRemapState& state) {
     if (state.assetScanFailed)
-        return true;
+        return static_cast<LONG>(GetTickCount() - state.assetScanRetryAt) < 0;
     __try {
         // Clones normally keep their geometry. Clothing rebuilds and other mods can replace it in-place.
         auto* link = rwLinkListGetFirstLLLink(&state.clump->atomicList);
@@ -1238,7 +1264,8 @@ static PedTextureRemapState* EnsurePedTextureRemapState(CPed* ped) {
     if (!ped)
         return nullptr;
     const int modelId = ped->m_nModelIndex;
-    CBaseModelInfo* mi = modelId >= 0 ? CModelInfo::GetModelInfo(modelId) : nullptr;
+    CBaseModelInfo* mi = CModelInfo::ms_modelInfoPtrs && modelId >= 0 && modelId < CModelInfo::ms_modelInfoCount
+        ? CModelInfo::GetModelInfo(modelId) : nullptr;
     const int txdIndex = mi && mi->GetModelType() == MODEL_INFO_PED ? mi->m_nTxdIndex : -1;
     return EnsureTextureRemapState(ped, ped->m_pRwClump, OrcTryGetPedModelNameById(modelId), nullptr, txdIndex, false);
 }
@@ -1348,6 +1375,7 @@ void OrcReloadTextureRemapNickBindings() {
         OrcIniCacheInvalidatePath(path.c_str());
     }
     g_textureRemapNickBindingsByDff.clear();
+    g_textureRemapNickRetryByDff.clear();
     ++g_textureRemapNickBindingRevision;
 }
 
@@ -1443,6 +1471,7 @@ bool OrcSaveLocalPedTextureRemapNickBinding(const char* nickCsv) {
     OrcIniCacheInvalidatePath(path.c_str());
     const std::string key = TextureRemapDffKey(dff, state->modelId);
     g_textureRemapNickBindingsByDff.erase(key);
+    g_textureRemapNickRetryByDff.erase(key);
     ++g_textureRemapNickBindingRevision;
     return true;
 }
@@ -1475,19 +1504,20 @@ bool OrcDeleteLocalPedTextureRemapNickBinding(int bindingId) {
     OrcIniCacheInvalidatePath(path.c_str());
     const std::string key = TextureRemapDffKey(dff, state->modelId);
     g_textureRemapNickBindingsByDff.erase(key);
+    g_textureRemapNickRetryByDff.erase(key);
     ++g_textureRemapNickBindingRevision;
     return true;
 }
 
 static void SetTextureRemapScopeTextures(size_t start, bool resume) {
-    for (size_t i = g_textureRemapRestoreEntries.size(); i > start; --i) {
-        const auto& entry = g_textureRemapRestoreEntries[i - 1];
-        __try {
-            RwTexture* expected = resume ? entry.original : entry.replacement;
-            if (entry.material->texture == expected)
-                entry.material->texture = resume ? entry.replacement : entry.original;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
+    for (size_t i = g_textureRemapRestoreEntries.size(); i > start; --i)
+        g_textureRemapRestoreEntries[i - 1].SetActive(resume);
+}
+
+static void EndTextureRemapScope(size_t start) {
+    while (g_textureRemapRestoreEntries.size() > start) {
+        g_textureRemapRestoreEntries.back().End();
+        g_textureRemapRestoreEntries.pop_back();
     }
 }
 
@@ -1538,8 +1568,9 @@ static void ApplyTextureRemaps(CPed* ped, RpClump* clump, PedTextureRemapState* 
                     _strnicmp(original->name, name.c_str(), name.size()) != 0)
                     continue;
             }
-            g_textureRemapRestoreEntries.push_back({binding.material, original, replacement});
-            binding.material->texture = replacement;
+            g_textureRemapRestoreEntries.emplace_back();
+            if (!g_textureRemapRestoreEntries.back().Begin(binding.material, replacement))
+                g_textureRemapRestoreEntries.pop_back();
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool logged = false;
@@ -1562,17 +1593,14 @@ void OrcTextureRemapRestoreAfter() {
     if (g_textureRemapRestoreScopes.empty())
         return;
     const size_t start = g_textureRemapRestoreScopes.back();
-    SetTextureRemapScopeTextures(start, false);
-    g_textureRemapRestoreEntries.resize(start);
+    EndTextureRemapScope(start);
     g_textureRemapRestoreScopes.pop_back();
     if (!g_textureRemapRestoreScopes.empty())
         SetTextureRemapScopeTextures(g_textureRemapRestoreScopes.back(), true);
 }
 
 void OrcTextureRemapRestoreAll() {
-    if (!g_textureRemapRestoreScopes.empty())
-        SetTextureRemapScopeTextures(g_textureRemapRestoreScopes.back(), false);
-    g_textureRemapRestoreEntries.clear();
+    EndTextureRemapScope(0);
     g_textureRemapRestoreScopes.clear();
 }
 

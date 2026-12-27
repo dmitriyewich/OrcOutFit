@@ -1,4 +1,5 @@
 #include "orc_ped_ref.h"
+#include "orc_material_texture_override.h"
 #include "orc_cursor_patches.h"
 #include "orc_skin_ini_path_cache.h"
 #include "orc_weapon_audio_cache_policy.h"
@@ -164,6 +165,68 @@ static void TestCursorPatches() {
     assert(!restored.pending && !restored.changedByOther && !patches.HasWrites());
 }
 
+// Model RenderWare's setter: retain new texture, release former texture.
+struct TestTexture { int refs = 1; };
+struct TestMaterial { TestTexture* texture; int refs = 1; };
+struct TestTextureOps {
+    using Material = TestMaterial;
+    using Texture = TestTexture;
+    static inline TestTexture* failPin = nullptr;
+    static bool PinMaterial(Material* m) { ++m->refs; return true; }
+    static bool PinTexture(Texture* t) {
+        if (t == failPin) return false;
+        ++t->refs; return true;
+    }
+    static Texture* Current(Material* m) { return m->texture; }
+    static bool Set(Material* m, Texture* t) {
+        if (t) ++t->refs;
+        if (m->texture) --m->texture->refs;
+        m->texture = t; return true;
+    }
+    static void UnpinTexture(Texture* t) { assert(t->refs > 0); --t->refs; }
+    static void UnpinMaterial(Material* m) {
+        assert(m->refs > 0);
+        if (--m->refs == 0 && m->texture) UnpinTexture(m->texture);
+    }
+};
+static void TestMaterialTextureOverride() {
+    TestTexture stock, outerTex, innerTex, foreign;
+    TestMaterial m{&stock}; ++stock.refs; // Dictionary + material.
+    using Entry = OrcMaterialTextureOverride<TestTextureOps>;
+    Entry outer;
+    assert(outer.Begin(&m, &outerTex));
+    assert(m.texture == &outerTex && m.refs == 2 && stock.refs == 2 && outerTex.refs == 3);
+    Entry moved(std::move(outer));
+    outer.End(); // A vector relocation must transfer, not duplicate ownership.
+    assert(m.texture == &outerTex && m.refs == 2);
+    outer = std::move(moved);
+    moved.End();
+    outer.SetActive(false);
+    assert(m.texture == &stock);
+    Entry inner;
+    assert(inner.Begin(&m, &innerTex));
+    assert(m.texture == &innerTex);
+    inner.End();
+    assert(m.texture == &stock && innerTex.refs == 1);
+    outer.SetActive(true);
+    assert(m.texture == &outerTex);
+    // A real setter from another renderer must not be overwritten on cleanup.
+    TestTextureOps::Set(&m, &foreign);
+    outer.End();
+    assert(m.texture == &foreign && m.refs == 1 && stock.refs == 1 && outerTex.refs == 1 && foreign.refs == 2);
+    outer.End(); // Idempotent.
+    assert(foreign.refs == 2);
+    TestTextureOps::failPin = &outerTex;
+    assert(!outer.Begin(&m, &outerTex));
+    assert(m.texture == &foreign && m.refs == 1 && foreign.refs == 2 && outerTex.refs == 1);
+    TestTextureOps::failPin = nullptr;
+    assert(outer.Begin(&m, &outerTex));
+    TestTextureOps::UnpinMaterial(&m); // Game drops geometry's material while drawing.
+    assert(m.refs == 1);
+    outer.End();
+    assert(m.refs == 0 && foreign.refs == 1 && outerTex.refs == 1);
+}
+
 int main() {
     static_assert(OrcPedRefMayBeLive(0) && OrcPedRefMayBeLive(0x100));
     static_assert(!OrcPedRefMayBeLive(kOrcInvalidPedRef) && !OrcPedRefMayBeLive(0x80) && !OrcPedRefMayBeLive(0x180));
@@ -171,6 +234,6 @@ int main() {
     static_assert(!OrcAudioCacheHasRoom(kOrcAudioBufferMaxBytes,1,1));
     static_assert(!OrcAudioCacheHasRoom(0,kOrcAudioBufferMaxEntries,0));
     static_assert(!OrcAudioCacheHasRoom(0,0,kOrcAudioBufferMaxBytes+1));
-    TestCursorPatches(); TestMissingPresetRetry(); TestAudioQueue(); TestAudioEviction(); TestExistingPolicies();
+    TestMaterialTextureOverride(); TestCursorPatches(); TestMissingPresetRetry(); TestAudioQueue(); TestAudioEviction(); TestExistingPolicies();
     std::cout << "OrcOutFit runtime policy tests passed\n";
 }

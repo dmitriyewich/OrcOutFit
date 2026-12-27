@@ -39,6 +39,7 @@
 #include "orc_render.h"
 #include "orc_types.h"
 #include "orc_weapon_assets.h"
+#include "orc_rw_texture_override.h"
 #include "orc_weapon_gunflash_state.h"
 #include "orc_weapon_render_policy.h"
 #include "orc_weapon_runtime.h"
@@ -168,7 +169,8 @@ static int FindWeaponReplacementAssetIndexByKeyLower(const std::string& keyLower
 
 static WeaponReplacementAsset* FindWeaponReplacementAssetByKey(const std::string& keyLower) {
     const int index = FindWeaponReplacementAssetIndexByKeyLower(keyLower);
-    return index >= 0 ? &g_weaponReplacementAssets[(size_t)index] : nullptr;
+    return index >= 0 && static_cast<size_t>(index) < g_weaponReplacementAssets.size()
+        ? &g_weaponReplacementAssets[(size_t)index] : nullptr;
 }
 
 void OrcRecordRenderedWeaponAsset(CPed* ped, OrcPedAssetKind kind, const std::string& key) {
@@ -327,6 +329,7 @@ static RwTexDictionary* ReadWeaponTxd(const char* path) {
 
 static void DestroyWeaponReplacementAssets() {
     ClearWeaponHudIconCache();
+    OrcRestoreWeaponTextureOverrides();
     for (auto& asset : g_weaponReplacementAssets) {
         OrcDestroyRwObjectInstance(asset.rwObject);
         DestroyWeaponTxd(asset.txd);
@@ -556,7 +559,16 @@ static bool ReadWeaponAssetDirectory(const std::string& path, WeaponAssetDirecto
     } while (FindNextFileA(find, &entry));
     const DWORD error = GetLastError();
     FindClose(find);
-    return error == ERROR_NO_MORE_FILES || LogWeaponAssetScanError(path, error);
+    if (error != ERROR_NO_MORE_FILES)
+        return LogWeaponAssetScanError(path, error);
+    const auto less = [](const std::string& a, const std::string& b) {
+        const int cmp = _stricmp(a.c_str(), b.c_str());
+        return cmp != 0 ? cmp < 0 : a < b;
+    };
+    std::sort(out.folders.begin(), out.folders.end(), less);
+    std::sort(out.dffs.begin(), out.dffs.end(), less);
+    std::sort(out.txds.begin(), out.txds.end(), less);
+    return true;
 }
 
 static bool SplitWeaponNickStem(const std::string& stem, const std::vector<std::string>& knownWeapons,
@@ -695,6 +707,7 @@ bool DiscoverWeaponReplacements(bool rerollStickyChoices) {
 
     auto stickyChoices = SnapshotWeaponReplacementStickyChoices();
     OrcInvalidateHeldWeaponDrawPreparation();
+    OrcRestoreWeaponTextureOverrides();
     OrcClearAllWeaponReplacementInstances();
     DestroyWeaponReplacementAssets();
     g_weaponReplacementAssets.reserve(entries.size());
@@ -734,11 +747,6 @@ WeaponReplacementStats OrcGetWeaponReplacementStats() {
     return g_weaponReplacementStats;
 }
 
-struct WeaponTextureRestoreEntry {
-    RpMaterial* material = nullptr;
-    RwTexture* texture = nullptr;
-};
-
 static std::vector<WeaponTextureAsset> g_weaponTextureAssets;
 static std::unordered_map<std::string, int> g_weaponTextureByNick;
 static std::unordered_map<std::string, int> g_weaponTextureBySkin;
@@ -747,12 +755,14 @@ static std::unordered_map<std::string, std::vector<int>> g_weaponTextureRandomBa
 static std::unordered_map<std::string, OrcSequentialPickState> g_weaponTextureSequentialStates;
 static std::unordered_map<std::string, OrcRandomNoRepeatPickState> g_weaponTextureNoRepeatStates;
 static std::unordered_map<std::string, int> g_weaponTextureRandomChoiceByPed;
-static std::vector<WeaponTextureRestoreEntry> g_weaponTextureRestoreEntries;
+static std::vector<OrcRwTextureOverride> g_weaponTextureRestoreEntries;
 static WeaponTextureStats g_weaponTextureStats;
 
-static void WeaponTextureRecordMaterialRestore(RpMaterial* material, RwTexture* oldTex) {
-    if (material)
-        g_weaponTextureRestoreEntries.push_back({ material, oldTex });
+static void ApplyWeaponTextureOverride(RpMaterial* material, RwTexture* replacement) {
+    if (!material || !replacement) return;
+    g_weaponTextureRestoreEntries.emplace_back();
+    if (!g_weaponTextureRestoreEntries.back().Begin(material, replacement))
+        g_weaponTextureRestoreEntries.pop_back();
 }
 
 static RwTexDictionary* GetTxdDictionaryByIndexMain(int txdIndex) {
@@ -879,7 +889,10 @@ static void WeaponRemapScanDictIntoCatalog(WeaponStockRemapCatalog& out, const c
 static WeaponStockRemapCatalog* OrcGetWeaponStockRemapCatalog(int wt) {
     if (wt <= 0 || wt >= (int)g_weaponModelId.size() || g_weaponModelId[(size_t)wt] <= 0)
         return nullptr;
-    const CBaseModelInfo* model = CModelInfo::GetModelInfo(g_weaponModelId[(size_t)wt]);
+    const int modelId = g_weaponModelId[(size_t)wt];
+    if (!CModelInfo::ms_modelInfoPtrs || modelId >= CModelInfo::ms_modelInfoCount)
+        return nullptr;
+    const CBaseModelInfo* model = CModelInfo::GetModelInfo(modelId);
     if (!model)
         return nullptr;
     const int txdIndex = model->m_nTxdIndex;
@@ -941,11 +954,13 @@ static RpMaterial* WeaponStockRemapApplyMaterialCB(RpMaterial* material, void* d
     if (!ctx->catalog || !ctx->selections)
         return material;
     const char* mName = material->texture->name;
-    if (!mName || !mName[0])
+    const size_t nameLength = strnlen_s(mName, sizeof(material->texture->name));
+    if (!nameLength || nameLength == sizeof(material->texture->name))
         return material;
     for (int i = 0; i < (int)ctx->catalog->slots.size(); ++i) {
         const WeaponStockRemapSlot& slot = ctx->catalog->slots[(size_t)i];
-        if (_stricmp(mName, slot.baseTexName.c_str()) != 0)
+        if (nameLength != slot.baseTexName.size() ||
+            _strnicmp(mName, slot.baseTexName.c_str(), nameLength) != 0)
             continue;
         const int varIdx = (i < (int)ctx->selections->size()) ? (*ctx->selections)[(size_t)i] : -1;
         if (varIdx < 0 || varIdx >= (int)slot.remaps.size())
@@ -953,8 +968,7 @@ static RpMaterial* WeaponStockRemapApplyMaterialCB(RpMaterial* material, void* d
         RwTexture* replacement = slot.remaps[(size_t)varIdx];
         if (!replacement || replacement == material->texture)
             break;
-        WeaponTextureRecordMaterialRestore(material, material->texture);
-        material->texture = replacement;
+        ApplyWeaponTextureOverride(material, replacement);
         break;
     }
     return material;
@@ -1034,12 +1048,8 @@ std::size_t OrcWeaponTextureRestorePoint() {
 
 void OrcRestoreWeaponTextureOverrides(std::size_t restorePoint) {
     while (g_weaponTextureRestoreEntries.size() > restorePoint) {
-        const WeaponTextureRestoreEntry entry = g_weaponTextureRestoreEntries.back();
+        g_weaponTextureRestoreEntries.back().End();
         g_weaponTextureRestoreEntries.pop_back();
-        __try {
-            entry.material->texture = entry.texture;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
     }
 }
 
@@ -1118,6 +1128,7 @@ bool DiscoverWeaponTextures() {
         return false;
 
     OrcInvalidateHeldWeaponDrawPreparation();
+    OrcRestoreWeaponTextureOverrides();
     ClearWeaponStockRemapRuntime();
     DestroyWeaponTextureAssets();
     g_weaponTextureAssets.reserve(entries.size());
@@ -1230,7 +1241,8 @@ static WeaponTextureAsset* PickUsableWeaponTexture(CPed* ped, const std::string&
 static WeaponTextureAsset* FindUsableWeaponTexture(const std::unordered_map<std::string, int>& index,
     const std::string& key) {
     const auto found = index.find(key);
-    if (found == index.end())
+    if (found == index.end() || found->second < 0 ||
+        static_cast<size_t>(found->second) >= g_weaponTextureAssets.size())
         return nullptr;
     WeaponTextureAsset& asset = g_weaponTextureAssets[(size_t)found->second];
     return EnsureWeaponTextureAssetLoaded(asset) ? &asset : nullptr;
@@ -1457,13 +1469,13 @@ static RpMaterial* WeaponTextureApplyMaterialCB(RpMaterial* material, void* data
     if (!material || !material->texture || !data)
         return material;
     WeaponTextureApplyCtx* ctx = reinterpret_cast<WeaponTextureApplyCtx*>(data);
-    if (!ctx->dict)
+    if (!ctx->dict || !material->texture->name[0] ||
+        strnlen_s(material->texture->name, sizeof(material->texture->name)) == sizeof(material->texture->name))
         return material;
     RwTexture* replacement = RwTexDictionaryFindNamedTexture(ctx->dict, material->texture->name);
     if (!replacement || !replacement->raster || replacement == material->texture)
         return material;
-    WeaponTextureRecordMaterialRestore(material, material->texture);
-    material->texture = replacement;
+    ApplyWeaponTextureOverride(material, replacement);
     return material;
 }
 
@@ -1747,7 +1759,7 @@ bool OrcPinWeaponReplacementChoiceForPed(CPed* ped, int wt, const std::string& r
 
     const std::string keyLower = OrcToLowerAscii(replacementKey);
     const int assetIndex = FindWeaponReplacementAssetIndexByKeyLower(keyLower);
-    if (assetIndex < 0)
+    if (assetIndex < 0 || static_cast<size_t>(assetIndex) >= g_weaponReplacementAssets.size())
         return false;
     const auto& asset = g_weaponReplacementAssets[(size_t)assetIndex];
     if (std::find(weaponNames.begin(), weaponNames.end(), asset.weaponNameLower) == weaponNames.end())
