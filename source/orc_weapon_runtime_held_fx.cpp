@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <intrin.h>
+#include <memory>
 #include <new>
 #include <windows.h>
 
@@ -452,7 +453,24 @@ struct FlashMaterialState {
     RwUInt8 originalAlpha = 0;
 };
 
-void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, std::vector<FlashMaterialState>& scratch) {
+void TryRestoreFlashMaterialAlpha(RpMaterial* material, RwUInt8 alpha, RwUInt8 original) {
+    __try { OrcRestoreOwnedDrawValue(material->color.alpha, alpha, original); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void TryRestoreFlashGeometry(RpGeometry* geometry, RwUInt32 oldFlags, bool modified) {
+    __try {
+        if (modified && !(oldFlags & rpGEOMETRYMODULATEMATERIALCOLOR))
+            RpGeometrySetFlags(geometry, RpGeometryGetFlags(geometry) & ~rpGEOMETRYMODULATEMATERIALCOLOR);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void TryReleaseFlashGeometry(RpGeometry* geometry) {
+    __try { RpGeometryDestroy(geometry); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, FlashMaterialState* scratch, size_t scratchCount) {
     if (!atomic)
         return;
     RpGeometry* geometry = RpAtomicGetGeometry(atomic);
@@ -460,7 +478,7 @@ void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, std::vector<FlashMateri
         return;
     const int count = geometry->matList.numMaterials;
     RpMaterial** materials = geometry->matList.materials;
-    if (!materials || count <= 0 || static_cast<std::size_t>(count) > scratch.size())
+    if (!materials || count <= 0 || static_cast<std::size_t>(count) > scratchCount)
         return;
 
     std::size_t pinned = 0;
@@ -499,21 +517,15 @@ void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, std::vector<FlashMateri
             RpMaterial* const material = scratch[i].material;
             if (!material)
                 continue;
-            __try {
-                if (modified)
-                    OrcRestoreOwnedDrawValue(material->color.alpha, alpha, scratch[i].originalAlpha);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            if (modified)
+                TryRestoreFlashMaterialAlpha(material, alpha, scratch[i].originalAlpha);
             OrcRwTextureOverrideOps::UnpinMaterial(material);
             scratch[i] = {};
             --pinned;
         }
         if (geometryPinned) {
-            __try {
-                if (modified && !(oldGeometryFlags & rpGEOMETRYMODULATEMATERIALCOLOR))
-                    RpGeometrySetFlags(geometry, RpGeometryGetFlags(geometry) & ~rpGEOMETRYMODULATEMATERIALCOLOR);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            __try { RpGeometryDestroy(geometry); }
-            __except (EXCEPTION_EXECUTE_HANDLER) {}
+            TryRestoreFlashGeometry(geometry, oldGeometryFlags, modified);
+            TryReleaseFlashGeometry(geometry);
         }
     }
 }
@@ -605,16 +617,17 @@ void OrcHeldDrawGunflash(OrcHeldGunflash& gunflash, RwUInt8 alpha) {
         return;
     // Scratch data belongs to this invocation rather than a shared cache, so nested draws
     // cannot overwrite the outer draw's saved state.
-    std::vector<FlashMaterialState> scratch;
-    try {
-        scratch.resize(gunflash.maxFlashMaterials);
-    } catch (const std::bad_alloc&) {
+    const size_t count = gunflash.maxFlashMaterials;
+    if (count == 0 || count > 4096)
+        return;
+    std::unique_ptr<FlashMaterialState[]> scratch(new(std::nothrow) FlashMaterialState[count]{});
+    if (!scratch) {
         OrcLogError("held weapon: insufficient memory for flash draw");
         return;
     }
     RwFrameGetLTM(gunflash.frame);
     for (RpAtomic* atomic : gunflash.atomics)
-        DrawGunflashAtomic(atomic, alpha, scratch);
+        DrawGunflashAtomic(atomic, alpha, scratch.get(), count);
 }
 
 void OrcWeaponEnsureFireFxHooksInstalled() {
