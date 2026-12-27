@@ -4,6 +4,9 @@ tests/*
 !tests/runtime_policy_tests.cpp
 !tests/ini_parser_tests.cpp
 !tests/audio_decoder_tests.cpp
+!tests/test_fix_mojibake.py
+__pycache__/
+*.pyc
 bin/
 obj/
 Debug/

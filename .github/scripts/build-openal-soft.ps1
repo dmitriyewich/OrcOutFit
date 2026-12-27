@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [string]$ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+    [string]$ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
+    [string]$Toolset = $env:ORC_OPENAL_TOOLSET
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,15 +40,32 @@ if (-not (Test-Path -LiteralPath $src)) {
 }
 
 $cache = Join-Path $build 'CMakeCache.txt'
-if (-not (Test-Path -LiteralPath $cache)) {
-    $gen = 'Visual Studio 18 2026'
-    $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path -LiteralPath $vsWhere) {
-        $vsMajor = & $vsWhere -latest -property catalog_buildVersion -requires Microsoft.Component.MSBuild 2>$null
-        if ($vsMajor -match '^17\.') { $gen = 'Visual Studio 17 2022' }
+# Match the MSBuild toolset even when the caller uses /p:PlatformToolset.
+$gen = 'Visual Studio 18 2026'
+$vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path -LiteralPath $vsWhere) {
+    $vsMajor = & $vsWhere -latest -property catalog_buildVersion -requires Microsoft.Component.MSBuild 2>$null
+    if ($vsMajor -match '^17\.') { $gen = 'Visual Studio 17 2022' }
+}
+if (-not $Toolset) {
+    $Toolset = if ($gen -eq 'Visual Studio 17 2022') { 'v143' } else { 'v145' }
+}
+if ($Toolset -notmatch '^v[0-9]+$') {
+    throw "Invalid OpenAL platform toolset: $Toolset"
+}
+
+if (Test-Path -LiteralPath $cache) {
+    $cacheText = Get-Content -LiteralPath $cache -Raw
+    foreach ($entry in @(
+        "CMAKE_GENERATOR:INTERNAL=$gen",
+        "CMAKE_GENERATOR_PLATFORM:INTERNAL=Win32",
+        "CMAKE_GENERATOR_TOOLSET:INTERNAL=$Toolset"
+    )) {
+        if ($cacheText -notmatch ('(?m)^' + [regex]::Escape($entry) + '\r?$')) {
+            throw "OpenAL CMake cache does not match '$entry'. Move the generated build/openal-soft directory aside and rebuild."
+        }
     }
-    $toolset = $env:ORC_OPENAL_TOOLSET
-    if (-not $toolset) { $toolset = 'v145' }
+} else {
     $cmakeArgs = @(
         '-S', $src,
         '-B', $build,
@@ -65,7 +83,7 @@ if (-not (Test-Path -LiteralPath $cache)) {
         '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
         # /MT: совпадает с плагином и prebuilt Plugin.lib (/MT). Debug -> /MTd.
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>',
-        "-T$toolset"
+        "-T$Toolset"
     )
     & $cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) {
