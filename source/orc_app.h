@@ -199,7 +199,7 @@ void InvalidateObjectSkinParamCache();
 void InvalidateStandardObjectSkinParamCache();
 void InvalidateStandardSkinLookupCache();
 
-void OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, std::vector<WeaponCfg>& w2,
+bool OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, std::vector<WeaponCfg>& w2,
     std::vector<HeldWeaponPoseCfg>* outHeld1 = nullptr,
     std::vector<HeldWeaponPoseCfg>* outHeld2 = nullptr,
     HeldWeaponCustomOverridesByWeapon* outHeldCustom1 = nullptr,

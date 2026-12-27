@@ -1,4 +1,5 @@
 #include "orc_ped_ref.h"
+#include "orc_path.h"
 #include "orc_material_texture_override.h"
 #include "orc_cursor_patches.h"
 #include "orc_skin_ini_path_cache.h"
@@ -88,6 +89,19 @@ static void TestAudioEviction() {
 }
 
 static void TestExistingPolicies() {
+    assert(OrcIsSafeWindowsFileStem("male_01"));
+    assert(OrcIsSafeWindowsFileStem("some.model"));
+    assert(!OrcIsSafeWindowsFileStem("../outside"));
+    assert(!OrcIsSafeWindowsFileStem("foo:stream"));
+    assert(!OrcIsSafeWindowsFileStem("CON"));
+    assert(!OrcIsSafeWindowsFileStem("com1.ext"));
+    assert(!OrcIsSafeWindowsFileStem("file."));
+    assert(!OrcIsSafeWindowsFileStem(""));
+    assert(!OrcIsSafeWindowsFileStem("CON .txt"));
+    assert(OrcSameAvailableFileSnapshot({OrcFilePresence::Missing, 0}, {OrcFilePresence::Missing, 0}));
+    assert(!OrcSameAvailableFileSnapshot({OrcFilePresence::Missing, 0}, {OrcFilePresence::Present, 10}));
+    assert(!OrcSameAvailableFileSnapshot({OrcFilePresence::Unavailable, 0}, {OrcFilePresence::Unavailable, 0}));
+    assert(!OrcSameAvailableFileSnapshot({OrcFilePresence::Present, 1}, {OrcFilePresence::Present, 2}));
     int value=2;
     assert(OrcRestoreOwnedDrawValue(value, 2, 1) && value == 1);
     value=3; // A different callback changed the temporary value.

@@ -2,6 +2,7 @@
 
 #include "orc_app.h"
 #include "orc_locale.h"
+#include "orc_path.h"
 #include "orc_types.h"
 #include "orc_ui_shared.h"
 #include "orc_ui_bones.h"
@@ -83,6 +84,10 @@ static HeldWeaponCustomOverridesByWeapon g_uiHeldCustom1;
 static HeldWeaponCustomOverridesByWeapon g_uiHeldCustom2;
 static std::string g_uiHeldCustomKey;
 static int g_uiWeaponSkinListIdx = 0;
+static std::string g_uiWeaponBufferDff;
+static std::string g_uiWeaponBufferPath;
+static OrcFileSnapshot g_uiWeaponBufferSnapshot{OrcFilePresence::Unavailable, 0};
+static bool g_uiWeaponBufferOk = false;
 static bool g_uiWeaponBuffersReady = false;
 static bool g_uiWeaponSecondary = false;
 
@@ -121,7 +126,9 @@ static void SyncWeaponUiBuffersFromSkinPick() {
     std::vector<std::pair<std::string, int>> skins;
     OrcCollectPedSkins(skins);
     if (skins.empty()) {
-        OrcLoadWeaponPresetFile("", g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
+        g_uiWeaponBufferDff.clear();
+        g_uiWeaponBufferPath.clear();
+        g_uiWeaponBufferOk = OrcLoadWeaponPresetFile("", g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
         MarkWeaponUiBuffersReady();
         return;
     }
@@ -129,11 +136,20 @@ static void SyncWeaponUiBuffersFromSkinPick() {
         g_uiWeaponSkinListIdx = 0;
 
     const std::string& dff = skins[(size_t)g_uiWeaponSkinListIdx].first;
+    g_uiWeaponBufferDff = dff;
     char wpath[MAX_PATH];
-    if (ResolveWeaponsIniForSkinDff(dff.c_str(), wpath, sizeof(wpath)))
-        OrcLoadWeaponPresetFile(wpath, g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
-    else
-        OrcLoadWeaponPresetFile("", g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
+    g_uiWeaponBufferPath.clear();
+    if (OrcIsSafeWindowsFileStem(dff)) {
+        if (ResolveWeaponsIniForSkinDff(dff.c_str(), wpath, sizeof(wpath)))
+            g_uiWeaponBufferPath = wpath;
+        else
+            g_uiWeaponBufferPath = OrcJoinPath(g_gameWeaponsDir, dff + ".ini");
+    }
+    g_uiWeaponBufferSnapshot = OrcProbeFileA(g_uiWeaponBufferPath.c_str());
+    const bool readOk = OrcLoadWeaponPresetFile(g_uiWeaponBufferPath.c_str(), g_uiWeapon1, g_uiWeapon2,
+        &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
+    g_uiWeaponBufferOk = readOk && OrcSameAvailableFileSnapshot(g_uiWeaponBufferSnapshot,
+        OrcProbeFileA(g_uiWeaponBufferPath.c_str()));
     for (size_t i = 0; i < g_uiWeapon1.size() && i < g_cfg.size(); i++)
         g_uiWeapon1[i].name = g_cfg[i].name;
     if (!g_uiHeldCustomKey.empty()) {
@@ -225,7 +241,7 @@ static void DrawWeaponPicker(const char* rowId, const char* numberId) {
                     g_uiWeaponIdx = wt;
                     g_uiWeaponSecondary = secondary;
                 }
-                if (localHas[wt]) {
+                if (wt >= 0 && static_cast<size_t>(wt) < localHas.size() && localHas[wt]) {
                     const ImVec2 min = ImGui::GetItemRectMin();
                     const ImVec2 max = ImGui::GetItemRectMax();
                     ImGui::GetWindowDrawList()->AddRectFilled(min, ImVec2(min.x + OrcUiScaled(3.0f), max.y),
@@ -250,18 +266,27 @@ static void DrawWeaponPicker(const char* rowId, const char* numberId) {
     }
 }
 
+static bool WeaponEditorSnapshotCurrent() {
+    return g_uiWeaponBufferOk && (g_uiWeaponBufferPath.empty() ||
+        OrcSameAvailableFileSnapshot(g_uiWeaponBufferSnapshot, OrcProbeFileA(g_uiWeaponBufferPath.c_str())));
+}
+
 static void DrawSaveSkinPresetButton(const std::string& dff) {
     static OrcUiWriteFeedback feedback;
     if (OrcUiButtonFullWidth(WT(OrcTextId::SaveToSkinWeapons))) {
         if (!CanSaveHeldEditorPoses()) {
             feedback.Report(OrcTextId::InvalidWeaponPreset);
         } else {
-            char path[MAX_PATH];
-            const bool pathFits = _snprintf_s(path, _TRUNCATE, "%s\\%s.ini", g_gameWeaponsDir, dff.c_str()) >= 0;
-            const bool written = pathFits && SaveAllWeaponsToIniFile(path, g_uiWeapon1, g_uiWeapon2, &g_uiHeld1,
-                &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
-            if (written)
+            // Refuse to overwrite a preset that was unreadable or edited externally.
+            const bool validTarget = OrcIsSafeWindowsFileStem(dff) && !g_uiWeaponBufferPath.empty() &&
+                _stricmp(dff.c_str(), g_uiWeaponBufferDff.c_str()) == 0 &&
+                g_uiWeaponBufferPath.size() < MAX_PATH && WeaponEditorSnapshotCurrent();
+            const bool written = validTarget && SaveAllWeaponsToIniFile(g_uiWeaponBufferPath.c_str(),
+                g_uiWeapon1, g_uiWeapon2, &g_uiHeld1, &g_uiHeld2, &g_uiHeldCustom1, &g_uiHeldCustom2);
+            if (written) {
+                g_uiWeaponBufferSnapshot = OrcProbeFileA(g_uiWeaponBufferPath.c_str());
                 InvalidatePerSkinWeaponCache();
+            }
             feedback.Report(written);
         }
     }
@@ -299,10 +324,22 @@ void OrcWeaponsUiDrawWeaponsTab() {
     std::vector<std::pair<std::string, int>> pedSkins;
     OrcCollectPedSkins(pedSkins);
     if (pedSkins.empty()) {
+        if (!g_uiWeaponBufferDff.empty())
+            SyncWeaponUiBuffersFromSkinPick();
         OrcUiTextDisabledWrapped(WT(OrcTextId::NoPedModelsInCacheReconnect));
     } else {
-        if (g_uiWeaponSkinListIdx < 0 || g_uiWeaponSkinListIdx >= (int)pedSkins.size())
-            g_uiWeaponSkinListIdx = 0;
+        // The streaming/model index can change when a mod loads/unloads models.
+        // Match the edited DFF, not the old row number, before previewing or saving.
+        const auto bound = std::find_if(pedSkins.begin(), pedSkins.end(), [](const auto& skin) {
+            return _stricmp(skin.first.c_str(), g_uiWeaponBufferDff.c_str()) == 0;
+        });
+        if (bound != pedSkins.end()) {
+            g_uiWeaponSkinListIdx = static_cast<int>(bound - pedSkins.begin());
+        } else {
+            if (g_uiWeaponSkinListIdx < 0 || g_uiWeaponSkinListIdx >= static_cast<int>(pedSkins.size()))
+                g_uiWeaponSkinListIdx = 0;
+            SyncWeaponUiBuffersFromSkinPick();
+        }
         if (OrcUiPedSkinPickerRowWithMySkin("wskinpick", WT(OrcTextId::PedSkinEditingTarget), pedSkins, &g_uiWeaponSkinListIdx))
             SyncWeaponUiBuffersFromSkinPick();
     }
@@ -399,7 +436,8 @@ void OrcWeaponsUiDrawWeaponsTab() {
                 ImGui::Separator();
                 static OrcUiWriteFeedback saveGlobalFeedback;
                 if (OrcUiButtonFullWidth(WT(OrcTextId::SaveToGlobal))) {
-                    const bool written = SaveAllWeaponsToIniFile(g_iniPath, g_uiWeapon1, g_uiWeapon2);
+                    const bool written = WeaponEditorSnapshotCurrent() &&
+                        SaveAllWeaponsToIniFile(g_iniPath, g_uiWeapon1, g_uiWeapon2);
                     if (written) {
                         g_cfg = g_uiWeapon1;
                         g_cfg2 = g_uiWeapon2;

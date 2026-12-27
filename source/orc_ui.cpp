@@ -414,29 +414,47 @@ static bool OrcUiComboRandomPickMode(const char* rowId, int* value) {
 
 static bool UiSliderFloat(const char* id, const char* label, float* value, float minValue, float maxValue, const char* format, ImGuiSliderFlags flags = 0) {
     UiBeginWideControl(id, label);
-    const bool changed = ImGui::SliderFloat("##value", value, minValue, maxValue, format, flags);
+    const float previous = *value;
+    const bool changed = ImGui::SliderFloat("##value", value, minValue, maxValue, format,
+        flags | ImGuiSliderFlags_AlwaysClamp);
     UiEndWideControl();
+    if (changed && !std::isfinite(*value)) {
+        *value = previous;
+        return false;
+    }
     return changed;
 }
 
 static bool UiSliderInt(const char* id, const char* label, int* value, int minValue, int maxValue, const char* format, ImGuiSliderFlags flags = 0) {
     UiBeginWideControl(id, label);
-    const bool changed = ImGui::SliderInt("##value", value, minValue, maxValue, format, flags);
+    const bool changed = ImGui::SliderInt("##value", value, minValue, maxValue, format, flags | ImGuiSliderFlags_AlwaysClamp);
     UiEndWideControl();
     return changed;
 }
 
 bool OrcUiDragFloat(const char* id, const char* label, float* value, float speed, float minValue, float maxValue, const char* format) {
     UiBeginWideControl(id, label);
-    const bool changed = ImGui::DragFloat("##value", value, speed, minValue, maxValue, format);
+    const float previous = *value;
+    const bool changed = ImGui::DragFloat("##value", value, speed, minValue, maxValue, format,
+        ImGuiSliderFlags_AlwaysClamp);
     UiEndWideControl();
+    if (changed && !std::isfinite(*value)) {
+        *value = previous;
+        return false;
+    }
     return changed;
 }
 
 static bool UiDragFloat3(const char* id, const char* label, float* values, float speed, float minValue, float maxValue, const char* format) {
     UiBeginWideControl(id, label);
-    const bool changed = ImGui::DragFloat3("##value", values, speed, minValue, maxValue, format);
+    const float previous[3] = {values[0], values[1], values[2]};
+    const bool changed = ImGui::DragFloat3("##value", values, speed, minValue, maxValue, format,
+        ImGuiSliderFlags_AlwaysClamp);
     UiEndWideControl();
+    if (changed && (!std::isfinite(values[0]) || !std::isfinite(values[1]) || !std::isfinite(values[2]))) {
+        std::copy(previous, previous + 3, values);
+        return false;
+    }
     return changed;
 }
 
@@ -598,11 +616,16 @@ static char g_uiTextureNickBuf[512] = {};
 static int g_uiObjSkinListIdx = 0;
 static CustomObjectSkinParams g_uiObjParams{};
 static bool g_uiObjParamsLoaded = false;
+static std::string g_uiObjParamsDff;
+static std::string g_uiObjParamsPath;
 static int g_uiStdObjectModelId = 0;
 static int g_uiStdObjectIdx = 0;
 static int g_uiStdObjectSkinListIdx = 0;
 static CustomObjectSkinParams g_uiStdObjParams{};
 static bool g_uiStdObjParamsLoaded = false;
+static std::string g_uiStdObjParamsDff;
+static int g_uiStdObjParamsModel = -1;
+static int g_uiStdObjParamsSlot = -1;
 static StandardObjectAddResult g_uiStdObjectAddResult = StandardObjectAddResult::Success;
 
 static int g_uiStdSkinListIdx = 0;
@@ -647,6 +670,19 @@ static void WeaponFilterEditorParams(CustomObjectSkinParams& obj) {
     if (OrcUiButtonFullWidth(T(OrcTextId::ClearWeaponSelection))) {
         obj.weaponTypes.clear();
     }
+}
+
+static bool RebindLoadedObjectSkin(const std::vector<std::pair<std::string, int>>& skins,
+    const std::string& loadedDff, int& index) {
+    if (loadedDff.empty())
+        return false;
+    const auto it = std::find_if(skins.begin(), skins.end(), [&](const auto& skin) {
+        return _stricmp(skin.first.c_str(), loadedDff.c_str()) == 0;
+    });
+    if (it == skins.end())
+        return false;
+    index = static_cast<int>(it - skins.begin());
+    return true;
 }
 
 void OrcUiMarkObjectEditorsStale() {
@@ -884,8 +920,13 @@ void OrcUiDraw() {
                 std::vector<std::pair<std::string, int>> pedSkins;
                 OrcCollectPedSkins(pedSkins);
                 if (pedSkins.empty()) {
+                    g_uiObjParamsLoaded = false;
                     OrcUiTextDisabledWrapped(T(OrcTextId::NoPedModelsInCache));
                 } else {
+                    if (g_uiObjParamsLoaded &&
+                        (g_uiObjParamsPath != obj.iniPath ||
+                         !RebindLoadedObjectSkin(pedSkins, g_uiObjParamsDff, g_uiObjSkinListIdx)))
+                        g_uiObjParamsLoaded = false;
                     if (g_uiObjSkinListIdx < 0 || g_uiObjSkinListIdx >= (int)pedSkins.size())
                         g_uiObjSkinListIdx = 0;
                     const bool skinChanged = UiPedSkinComboWithMySkin("objskin", T(OrcTextId::PedSkinDffName), pedSkins, &g_uiObjSkinListIdx);
@@ -893,6 +934,8 @@ void OrcUiDraw() {
                         const std::string& sdff = pedSkins[(size_t)g_uiObjSkinListIdx].first;
                         g_uiObjParams = {};
                         LoadObjectSkinParamsFromIni(obj.iniPath.c_str(), sdff.c_str(), g_uiObjParams);
+                        g_uiObjParamsDff = sdff;
+                        g_uiObjParamsPath = obj.iniPath;
                         g_uiObjParamsLoaded = true;
                     }
                 }
@@ -1008,9 +1051,14 @@ void OrcUiDraw() {
                         const StandardObjectSlotCfg& obj = g_standardObjects[(size_t)g_uiStdObjectIdx];
 
                         if (pedSkins.empty()) {
+                            g_uiStdObjParamsLoaded = false;
                             g_livePreviewStandardObjectActive = false;
                             OrcUiTextDisabledWrapped(T(OrcTextId::NoPedModelsInCache));
                         } else {
+                            if (g_uiStdObjParamsLoaded &&
+                                (g_uiStdObjParamsModel != obj.modelId || g_uiStdObjParamsSlot != obj.slot ||
+                                 !RebindLoadedObjectSkin(pedSkins, g_uiStdObjParamsDff, g_uiStdObjectSkinListIdx)))
+                                g_uiStdObjParamsLoaded = false;
                             if (g_uiStdObjectSkinListIdx < 0 || g_uiStdObjectSkinListIdx >= (int)pedSkins.size())
                                 g_uiStdObjectSkinListIdx = 0;
                             const bool skinChanged = UiPedSkinComboWithMySkin("std_obj_skin", T(OrcTextId::PedSkinDffName), pedSkins, &g_uiStdObjectSkinListIdx);
@@ -1018,6 +1066,9 @@ void OrcUiDraw() {
                                 const std::string& sdff = pedSkins[(size_t)g_uiStdObjectSkinListIdx].first;
                                 g_uiStdObjParams = {};
                                 LoadStandardObjectSkinParamsFromIni(obj.modelId, obj.slot, sdff.c_str(), g_uiStdObjParams);
+                                g_uiStdObjParamsDff = sdff;
+                                g_uiStdObjParamsModel = obj.modelId;
+                                g_uiStdObjParamsSlot = obj.slot;
                                 g_uiStdObjParamsLoaded = true;
                             }
 

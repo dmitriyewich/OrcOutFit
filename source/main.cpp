@@ -1218,7 +1218,7 @@ void OrcBuildWeaponSkinPresetFromIniDocument(
         LoadHeldWeaponCustomPresetFromIni(&doc, *outCustomH1, *outCustomH2, outW1.size());
 }
 
-void OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, std::vector<WeaponCfg>& w2,
+bool OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, std::vector<WeaponCfg>& w2,
                             std::vector<HeldWeaponPoseCfg>* outHeld1,
                             std::vector<HeldWeaponPoseCfg>* outHeld2,
                             HeldWeaponCustomOverridesByWeapon* outHeldCustom1,
@@ -1227,24 +1227,28 @@ void OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, s
     w2 = g_cfg2;
     if (outHeldCustom1) outHeldCustom1->assign(w1.size(), HeldWeaponCustomOverrides{});
     if (outHeldCustom2) outHeldCustom2->assign(w2.size(), HeldWeaponCustomOverrides{});
-    if (!fullPath || !fullPath[0] || !OrcFileExistsA(fullPath)) {
+    const bool defaultOnly = !fullPath || !fullPath[0];
+    const auto initial = defaultOnly ? OrcFileSnapshot{OrcFilePresence::Missing, 0} : OrcProbeFileA(fullPath);
+    if (initial.presence != OrcFilePresence::Present) {
         if (outHeld1 || outHeld2) {
             std::vector<HeldWeaponPoseCfg> h1, h2;
             LoadHeldWeaponPresetFromIni(nullptr, h1, h2, w1);
             if (outHeld1) *outHeld1 = std::move(h1);
             if (outHeld2) *outHeld2 = std::move(h2);
         }
-        return;
+        return initial.presence == OrcFilePresence::Missing;
     }
-    const OrcIniDocument* presetDoc = OrcIniCacheGet(fullPath);
-    if (!presetDoc || !presetDoc->IsLoaded()) {
+    // Editing a preset requires a fresh, stable read, not the runtime's last-good cache.
+    OrcIniDocument fresh;
+    const OrcIniDocument* presetDoc = &fresh;
+    if (!fresh.LoadFromFile(fullPath) || !OrcSameAvailableFileSnapshot(initial, OrcProbeFileA(fullPath))) {
         if (outHeld1 || outHeld2) {
             std::vector<HeldWeaponPoseCfg> h1, h2;
             LoadHeldWeaponPresetFromIni(nullptr, h1, h2, w1);
             if (outHeld1) *outHeld1 = std::move(h1);
             if (outHeld2) *outHeld2 = std::move(h2);
         }
-        return;
+        return false;
     }
     LoadWeaponOverridesFromIni(*presetDoc, w1, w2);
     if (outHeld1 || outHeld2) {
@@ -1255,6 +1259,7 @@ void OrcLoadWeaponPresetFile(const char* fullPath, std::vector<WeaponCfg>& w1, s
     }
     if (outHeldCustom1 && outHeldCustom2)
         LoadHeldWeaponCustomPresetFromIni(presetDoc, *outHeldCustom1, *outHeldCustom2, w1.size());
+    return true;
 }
 
 struct WeaponSkinPresetState {
@@ -1371,7 +1376,7 @@ bool ResolveWeaponsIniForSkinDff(const char* skinDffName, char* outPath, size_t 
     if (!skinDffName || !skinDffName[0] || !outPath || outPathChars == 0)
         return false;
     outPath[0] = 0;
-    if (std::strpbrk(skinDffName, "\\/:*?\"<>|"))
+    if (!OrcIsSafeWindowsFileStem(skinDffName))
         return false;
 
     const std::string key = OrcToLowerAscii(skinDffName);
