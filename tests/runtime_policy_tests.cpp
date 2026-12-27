@@ -88,6 +88,10 @@ static void TestAudioEviction() {
 }
 
 static void TestExistingPolicies() {
+    int value=2;
+    assert(OrcRestoreOwnedDrawValue(value, 2, 1) && value == 1);
+    value=3; // A different callback changed the temporary value.
+    assert(!OrcRestoreOwnedDrawValue(value, 2, 1) && value == 3);
     const std::vector<int> pool{0,1,2,3};
     for(int seed=0; seed<1000; ++seed) {
         std::srand(seed);

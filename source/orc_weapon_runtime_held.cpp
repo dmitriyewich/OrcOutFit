@@ -16,6 +16,7 @@
 #include "orc_render.h"
 #include "orc_types.h"
 #include "orc_weapon_assets.h"
+#include "orc_weapon_gunflash_state.h"
 #include "orc_weapon_metadata_cache.h"
 #include "orc_weapon_render.h"
 #include "orc_weapon_render_policy.h"
@@ -120,6 +121,14 @@ bool FiniteMatrix(const RwMatrix& matrix) {
             return false;
     }
     return true;
+}
+
+bool SameFrameTransform(const RwMatrix& a, const RwMatrix& b) {
+    // UpdateObjects can change cached flags; compare only the four transform vectors.
+    return std::memcmp(&a.right, &b.right, sizeof(RwV3d)) == 0 &&
+        std::memcmp(&a.up, &b.up, sizeof(RwV3d)) == 0 &&
+        std::memcmp(&a.at, &b.at, sizeof(RwV3d)) == 0 &&
+        std::memcmp(&a.pos, &b.pos, sizeof(RwV3d)) == 0;
 }
 
 void SetFrameMatrix(RwFrame* frame, const RwMatrix& source) {
@@ -265,9 +274,11 @@ bool IsLeftHand(CPed* ped, const RwMatrix& stockPose) {
 struct HeldDrawScope {
     CPed* ped = nullptr;
     HeldWeapon* held = nullptr;
+    RwObject* stock = nullptr;
     RwFrame* frame = nullptr;
     RwMatrix world{};
     RwMatrix originalLocal{};
+    RwMatrix appliedLocal{};
     std::size_t textureRestorePoint = 0;
     bool left = false;
     bool drawGunflash = true;
@@ -282,6 +293,7 @@ bool InitHeldDraw(HeldDrawScope& scope, RwObject* stock, int nativeHand = -1) {
     __try {
         if (!FindStockOwner(stock, scope.ped, scope.held))
             return false;
+        scope.stock = stock;
         scope.frame = WeaponFrame(stock);
         if (!scope.frame)
             return false;
@@ -342,6 +354,7 @@ void PrepareStockDraw(HeldDrawScope& scope, bool applyTextures = true) {
     scope.originalLocal = *RwFrameGetMatrix(scope.frame);
     RwMatrix adjusted = scope.originalLocal;
     if (OrcApplyHeldWeaponPoseToMatrix(adjusted, pose)) {
+        scope.appliedLocal = adjusted;
         scope.restoreFrame = true;
         SetFrameMatrix(scope.frame, adjusted);
     }
@@ -353,7 +366,10 @@ void PrepareStockDraw(HeldDrawScope& scope, bool applyTextures = true) {
 void RestoreStockDraw(HeldDrawScope& scope) {
     __try {
         __try {
-            if (scope.restoreFrame)
+            if (scope.restoreFrame && scope.ped && scope.stock &&
+                scope.ped->m_pWeaponObject == scope.stock &&
+                WeaponFrame(scope.stock) == scope.frame &&
+                SameFrameTransform(*RwFrameGetMatrix(scope.frame), scope.appliedLocal))
                 SetFrameMatrix(scope.frame, scope.originalLocal);
         } __finally {
             OrcRestoreWeaponTextureOverrides(scope.textureRestorePoint);
@@ -497,11 +513,12 @@ int __fastcall RenderSilentPatchWeapon(CPed** pedSlot, void*, bool mesh, bool fl
         OrcApplyHeldWeaponPoseToMatrix(matrix, scope.held->replacementPose[scope.left]);
         SetFrameMatrix(frame, matrix);
         RwObject* stock = ped->m_pWeaponObject;
-        ped->m_pWeaponObject = replacement.object;
+        RwObject* const applied = replacement.object;
+        ped->m_pWeaponObject = applied;
         __try {
             return g_silentPatchWeaponDraw(pedSlot, mesh, flash, true, left);
         } __finally {
-            ped->m_pWeaponObject = stock;
+            OrcRestoreOwnedDrawValue(ped->m_pWeaponObject, applied, stock);
         }
     }
 

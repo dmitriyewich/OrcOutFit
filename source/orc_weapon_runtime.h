@@ -3,6 +3,7 @@
 #include "RenderWare.h"
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,7 +18,7 @@ struct OrcHeldGunflash {
     RwV3d muzzleOffset{};
     bool hasMuzzleOffset = false;
     std::vector<RpAtomic*> atomics;
-    std::vector<RwUInt8> alphaScratch;
+    std::size_t maxFlashMaterials = 0;
 };
 
 constexpr int OrcWeaponSlotMax = 20;

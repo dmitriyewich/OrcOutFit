@@ -10,12 +10,14 @@
 #include <cmath>
 #include <cstring>
 #include <intrin.h>
+#include <new>
 #include <windows.h>
 
 #include "external/MinHook/include/MinHook.h"
 #include "orc_app.h"
 #include "orc_log.h"
 #include "orc_render.h"
+#include "orc_rw_texture_override.h"
 #include "orc_weapon_assets.h"
 #include "orc_weapon_gunflash_state.h"
 #include "orc_weapon_metadata_cache.h"
@@ -275,16 +277,19 @@ bool __fastcall DoGunFlashDetour(CPed* ped, void*, int duration, bool left) {
             clone && gunflash && gunflash->frame && !gunflash->atomics.empty()) {
             RwObject* const stock = ped->m_pWeaponObject;
             RwFrame* const stockGunflash = ped->m_pGunflashObject;
+            RwFrame* const appliedFlash = gunflash->frame;
             ped->m_pWeaponObject = clone;
-            ped->m_pGunflashObject = gunflash->frame;
+            ped->m_pGunflashObject = appliedFlash;
             __try {
                 const bool started = g_doGunFlashOriginal(ped, duration, left);
                 if (started)
-                    RwFrameUpdateObjects(gunflash->frame);
+                    RwFrameUpdateObjects(appliedFlash);
                 return started;
             } __finally {
-                ped->m_pWeaponObject = stock;
-                ped->m_pGunflashObject = stockGunflash;
+                const bool ownsWeapon = OrcRestoreOwnedDrawValue(ped->m_pWeaponObject, clone, stock);
+                // If a callback installed a different weapon, the old stock flash may no longer be valid.
+                RwFrame* const restoreFlash = ownsWeapon ? stockGunflash : nullptr;
+                OrcRestoreOwnedDrawValue(ped->m_pGunflashObject, appliedFlash, restoreFlash);
             }
         }
     }
@@ -357,7 +362,8 @@ bool SampleMuzzle(RpClump* clump, RwFrame* flash, const RwV3d& reference, float&
 
 bool IsFlashMesh(const RpGeometry* geometry) {
     return geometry && geometry->numTriangles > 0 &&
-        geometry->matList.materials && geometry->matList.numMaterials > 0;
+        geometry->matList.materials && geometry->matList.numMaterials > 0 &&
+        geometry->matList.numMaterials <= 4096;
 }
 
 RpAtomic* PrepareGunflashAtomic(RpAtomic* atomic, void* data) {
@@ -370,8 +376,8 @@ RpAtomic* PrepareGunflashAtomic(RpAtomic* atomic, void* data) {
     if (IsFlashMesh(geometry)) {
         gunflash.atomics.push_back(atomic);
         const auto materialCount = static_cast<std::size_t>(geometry->matList.numMaterials);
-        if (materialCount > gunflash.alphaScratch.size())
-            gunflash.alphaScratch.resize(materialCount);
+        if (materialCount > gunflash.maxFlashMaterials)
+            gunflash.maxFlashMaterials = materialCount;
     }
     return atomic;
 }
@@ -441,7 +447,14 @@ bool InheritStockGunflash(CPed* ped, RpClump* clump, const RwV3d& reference, Orc
     return true;
 }
 
-void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, std::vector<RwUInt8>& scratch) {
+struct FlashMaterialState {
+    RpMaterial* material = nullptr;
+    RwUInt8 originalAlpha = 0;
+};
+
+void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, std::vector<FlashMaterialState>& scratch) {
+    if (!atomic)
+        return;
     RpGeometry* geometry = RpAtomicGetGeometry(atomic);
     if (!geometry)
         return;
@@ -450,28 +463,58 @@ void DrawGunflashAtomic(RpAtomic* atomic, RwUInt8 alpha, std::vector<RwUInt8>& s
     if (!materials || count <= 0 || static_cast<std::size_t>(count) > scratch.size())
         return;
 
-    // A geometry may share materials with another atomic or have duplicate material slots.
-    // Capture the complete original state before changing the first slot.
-    for (int i = 0; i < count; ++i) {
-        if (materials[i])
-            scratch[i] = materials[i]->color.alpha;
-    }
-
-    const auto oldGeometryFlags = RpGeometryGetFlags(geometry);
+    std::size_t pinned = 0;
+    bool geometryPinned = false;
+    bool modified = false;
+    RwUInt32 oldGeometryFlags = 0;
     __try {
-        RpGeometrySetFlags(geometry, oldGeometryFlags | rpGEOMETRYMODULATEMATERIALCOLOR);
+        // RpGeometryDestroy decrements this same short refCount in GTA 1.0 US.
+        // Keep the original geometry alive if the native render callback replaces it.
+        if (geometry->refCount <= 0 || geometry->refCount == 0x7fff)
+            __leave;
+        ++geometry->refCount;
+        geometryPinned = true;
         for (int i = 0; i < count; ++i) {
-            if (materials[i])
-                materials[i]->color.alpha = alpha;
+            RpMaterial* material = materials[i];
+            scratch[i] = {};
+            if (material) {
+                if (!OrcRwTextureOverrideOps::PinMaterial(material))
+                    __leave;
+                scratch[i].material = material;
+                ++pinned;
+                scratch[i].originalAlpha = material->color.alpha;
+            }
         }
-        // The ordinary clump pass skips all flash atomics. Direct draw uses the same native callback.
+        // Capture every material before modifying any slot (duplicate pointers are legal).
+        oldGeometryFlags = RpGeometryGetFlags(geometry);
+        modified = true;
+        RpGeometrySetFlags(geometry, oldGeometryFlags | rpGEOMETRYMODULATEMATERIALCOLOR);
+        for (int i = 0; i < count; ++i)
+            if (scratch[i].material)
+                scratch[i].material->color.alpha = alpha;
         RpAtomicRender(atomic);
     } __finally {
-        for (int i = 0; i < count; ++i) {
-            if (materials[i])
-                materials[i]->color.alpha = scratch[i];
+        // Release each acquired reference even when rendering or another restoration fails.
+        for (int i = 0; i < count && pinned != 0; ++i) {
+            RpMaterial* const material = scratch[i].material;
+            if (!material)
+                continue;
+            __try {
+                if (modified)
+                    OrcRestoreOwnedDrawValue(material->color.alpha, alpha, scratch[i].originalAlpha);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            OrcRwTextureOverrideOps::UnpinMaterial(material);
+            scratch[i] = {};
+            --pinned;
         }
-        RpGeometrySetFlags(geometry, oldGeometryFlags);
+        if (geometryPinned) {
+            __try {
+                if (modified && !(oldGeometryFlags & rpGEOMETRYMODULATEMATERIALCOLOR))
+                    RpGeometrySetFlags(geometry, RpGeometryGetFlags(geometry) & ~rpGEOMETRYMODULATEMATERIALCOLOR);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            __try { RpGeometryDestroy(geometry); }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
     }
 }
 
@@ -558,9 +601,20 @@ RwUInt8 OrcHeldGunflashAlpha(const CPed* ped, const OrcHeldGunflash* gunflash, b
 }
 
 void OrcHeldDrawGunflash(OrcHeldGunflash& gunflash, RwUInt8 alpha) {
+    if (!gunflash.frame || gunflash.atomics.empty())
+        return;
+    // Scratch data belongs to this invocation rather than a shared cache, so nested draws
+    // cannot overwrite the outer draw's saved state.
+    std::vector<FlashMaterialState> scratch;
+    try {
+        scratch.resize(gunflash.maxFlashMaterials);
+    } catch (const std::bad_alloc&) {
+        OrcLogError("held weapon: insufficient memory for flash draw");
+        return;
+    }
     RwFrameGetLTM(gunflash.frame);
     for (RpAtomic* atomic : gunflash.atomics)
-        DrawGunflashAtomic(atomic, alpha, gunflash.alphaScratch);
+        DrawGunflashAtomic(atomic, alpha, scratch);
 }
 
 void OrcWeaponEnsureFireFxHooksInstalled() {

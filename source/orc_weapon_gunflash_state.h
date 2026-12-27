@@ -106,3 +106,12 @@ constexpr OrcGunflashFrameBeforeCloneDestroy OrcSelectGunflashFrameBeforeCloneDe
     return stockFrameIsRenderable ? OrcGunflashFrameBeforeCloneDestroy::UseStock
                                   : OrcGunflashFrameBeforeCloneDestroy::Clear;
 }
+
+// Temporary render overrides must not erase a later change made by another callback.
+template<class T>
+constexpr bool OrcRestoreOwnedDrawValue(T& current, const T& applied, const T& original) noexcept {
+    if (current != applied)
+        return false;
+    current = original;
+    return true;
+}
