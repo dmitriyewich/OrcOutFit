@@ -15,26 +15,22 @@ static std::unordered_map<std::string, OrcIniCacheEntry> g_orcIniDocCache;
 
 const OrcIniDocument* OrcIniCacheGet(const char* pathUtf8) {
     if (!pathUtf8 || !pathUtf8[0]) return nullptr;
-
-    const std::string key(pathUtf8);
-    const uint64_t wt = OrcFileLastWriteUtcTicks(pathUtf8);
-    if (wt == 0 && !OrcFileExistsA(pathUtf8)) {
+    const std::string key = OrcToLowerAscii(pathUtf8);
+    const auto before = OrcProbeFileA(pathUtf8);
+    if (before.presence == OrcFilePresence::Missing) {
         g_orcIniDocCache.erase(key);
         return nullptr;
     }
-
     auto it = g_orcIniDocCache.find(key);
-    if (it != g_orcIniDocCache.end() && it->second.lastWriteTicks == wt && it->second.doc.IsLoaded())
-        return &it->second.doc;
-
+    const OrcIniDocument* previous = it == g_orcIniDocCache.end() ? nullptr : &it->second.doc;
+    if (before.presence == OrcFilePresence::Unavailable) return previous;
+    if (previous && it->second.lastWriteTicks == before.writeTicks && previous->IsLoaded()) return previous;
     OrcIniDocument fresh;
-    if (!fresh.LoadFromFile(pathUtf8)) {
-        g_orcIniDocCache.erase(key);
-        return nullptr;
-    }
-
+    if (!fresh.LoadFromFile(pathUtf8)) return previous;
+    const auto after = OrcProbeFileA(pathUtf8);
+    if (after.presence != OrcFilePresence::Present || before.writeTicks != after.writeTicks) return previous;
     OrcIniCacheEntry entry;
-    entry.lastWriteTicks = wt;
+    entry.lastWriteTicks = after.writeTicks;
     entry.doc = std::move(fresh);
     const auto ins = g_orcIniDocCache.insert_or_assign(key, std::move(entry));
     return &ins.first->second.doc;
@@ -42,7 +38,7 @@ const OrcIniDocument* OrcIniCacheGet(const char* pathUtf8) {
 
 void OrcIniCacheInvalidatePath(const char* pathUtf8) {
     if (!pathUtf8 || !pathUtf8[0]) return;
-    g_orcIniDocCache.erase(std::string(pathUtf8));
+    g_orcIniDocCache.erase(OrcToLowerAscii(pathUtf8));
 }
 
 void OrcIniCacheInvalidateAll() { g_orcIniDocCache.clear(); }

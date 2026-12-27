@@ -4,6 +4,9 @@
 #include "SimpleIni.h"
 
 #include <cstdlib>
+#include <cstdio>
+#include <limits>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -32,25 +35,27 @@ bool OrcIniDocument::IsLoaded() const { return m_impl != nullptr; }
 
 bool OrcIniDocument::LoadFromFile(const char* pathUtf8) {
     Clear();
-    if (!pathUtf8 || !pathUtf8[0])
-        return false;
-
-    auto impl = std::make_unique<Impl>();
-    const SI_Error err = impl->ini.LoadFile(pathUtf8);
-    if (err != SI_OK)
-        return false;
-
-    m_impl = std::move(impl);
-    return true;
+    if (!pathUtf8 || !pathUtf8[0]) return false;
+    const auto closeFile = [](FILE* handle) { if (handle) std::fclose(handle); };
+    std::unique_ptr<FILE, decltype(closeFile)> file(std::fopen(pathUtf8, "rb"), closeFile);
+    if (!file || std::fseek(file.get(), 0, SEEK_END) != 0) return false;
+    const long length = std::ftell(file.get());
+    if (length < 0 || static_cast<unsigned long>(length) > kOrcMaxIniBytes ||
+        std::fseek(file.get(), 0, SEEK_SET) != 0) return false;
+    std::string bytes(static_cast<size_t>(length), '\0');
+    if (!bytes.empty() && std::fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) return false;
+    // Reject growth during the read; do not silently parse a prefix.
+    if (std::fgetc(file.get()) != EOF || std::ferror(file.get())) return false;
+    return LoadFromMemory(bytes.data(), bytes.size());
 }
 
 bool OrcIniDocument::LoadFromMemory(const char* data, size_t byteLen) {
     Clear();
-    if (!data && byteLen != 0)
+    if (byteLen > kOrcMaxIniBytes || (!data && byteLen != 0))
         return false;
 
     auto impl = std::make_unique<Impl>();
-    const SI_Error err = impl->ini.LoadData(data, byteLen);
+    const SI_Error err = impl->ini.LoadData(data ? data : "", byteLen);
     if (err != SI_OK)
         return false;
 
@@ -112,8 +117,9 @@ int OrcIniDocument::GetInt(const char* section, const char* key, int defaultValu
     }
 
     char* end = nullptr;
-    const long v = std::strtol(s, &end, 10);
+    const long long v = std::strtoll(s, &end, 10);
     if (end == s)
         return 0;
-    return static_cast<int>(v);
+    return static_cast<int>(std::clamp(v, static_cast<long long>(std::numeric_limits<int>::min()),
+        static_cast<long long>(std::numeric_limits<int>::max())));
 }

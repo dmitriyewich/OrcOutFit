@@ -50,6 +50,7 @@
 #include "orc_app.h"
 #include "orc_ini.h"
 #include "orc_ini_document.h"
+#include "orc_numeric_parse.h"
 #include "orc_ini_cache.h"
 #include "orc_ini_held.h"
 #include "orc_weapon_preset_async.h"
@@ -150,86 +151,101 @@ int  g_heldWeaponStatusIntervalMs = 10000;
 std::vector<WeaponCfg> g_cfg;
 std::vector<WeaponCfg> g_cfg2; // secondary dual-wield placement
 
-static constexpr uintptr_t kAddr_RwRasterDestroy = 0x7C6A10;
-static constexpr uintptr_t kAddr_RwRasterFreeList = 0xC978B8;
+// These are RenderWare plugin destructor callbacks, not RwRasterDestroy.
+// GTA SA 1.0 US registers them via RpGeometryRegisterPlugin (skin),
+// RwFrameRegisterPlugin (HAnim) and RpMaterialRegisterPlugin (env map).
+static constexpr uintptr_t kAddr_SkinGeometryDestructor = 0x7C6A10;
+static constexpr uintptr_t kAddr_SkinFreeList = 0xC978B8;
 static constexpr uintptr_t kAddr_HAnimDestructor = 0x7C4770;
+static constexpr uintptr_t kAddr_EnvMaterialDestructor = 0x5D95B0;
 
-using RwRasterDestroyFn = RwBool(__cdecl*)(RwRaster*);
-using HAnimDestructorFn = void*(__cdecl*)(void*, int, int);
-static RwRasterDestroyFn g_RwRasterDestroy_Orig = nullptr;
-static HAnimDestructorFn g_HAnimDestructor_Orig = nullptr;
+using RwDestructorFn = void*(__cdecl*)(void*, int, int);
+static RwDestructorFn g_skinGeometryDestructorOriginal = nullptr;
+static RwDestructorFn g_hAnimDestructorOriginal = nullptr;
+static RwDestructorFn g_envMaterialDestructorOriginal = nullptr;
 static bool g_renderWareShutdownGuardsInstalled = false;
 
-static void* GetRwRasterFreeList() {
+static void* GetSkinFreeList() {
     __try {
-        return *reinterpret_cast<void**>(kAddr_RwRasterFreeList);
+        return *reinterpret_cast<void**>(kAddr_SkinFreeList);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
 }
 
-static RwBool __cdecl RwRasterDestroy_Detour(RwRaster* raster) {
-    if (g_orcRuntimeShuttingDown && raster && !GetRwRasterFreeList()) {
-        OrcLogInfoThrottled(511,
-            3000u,
-            "shutdown guard: skip late RwRasterDestroy raster=%p freeList=null",
-            static_cast<void*>(raster));
-        return TRUE;
+static void* __cdecl SkinGeometryDestructor_Detour(void* object, int offset, int size) {
+    if (g_orcRuntimeShuttingDown && object && !GetSkinFreeList()) {
+        OrcLogInfoThrottled(511, 3000u, "shutdown guard: skip late skin geometry destructor object=%p", object);
+        return object;
     }
-    return g_RwRasterDestroy_Orig ? g_RwRasterDestroy_Orig(raster) : FALSE;
+    return g_skinGeometryDestructorOriginal ? g_skinGeometryDestructorOriginal(object, offset, size) : object;
 }
 
 static void* __cdecl HAnimDestructor_Detour(void* object, int offset, int size) {
     if (g_orcRuntimeShuttingDown) {
-        OrcLogInfoThrottled(512,
-            3000u,
-            "shutdown guard: skip late HAnimDestructor object=%p offset=%d size=%d",
-            object,
-            offset,
-            size);
+        OrcLogInfoThrottled(512, 3000u, "shutdown guard: skip late HAnim destructor object=%p", object);
         return object;
     }
-    return g_HAnimDestructor_Orig ? g_HAnimDestructor_Orig(object, offset, size) : object;
+    return g_hAnimDestructorOriginal ? g_hAnimDestructorOriginal(object, offset, size) : object;
+}
+
+static void* __cdecl EnvMaterialDestructor_Detour(void* object, int offset, int size) {
+    // The env-material pool can already be gone when plugin clones are destroyed.
+    // Maintain RenderWare's return-object contract instead of writing a naked RET.
+    if (g_orcRuntimeShuttingDown)
+        return object;
+    return g_envMaterialDestructorOriginal ? g_envMaterialDestructorOriginal(object, offset, size) : object;
+}
+
+static bool ShutdownGuardEntryMatches(const void* target, const BYTE* expected, size_t count) {
+    __try {
+        return std::memcmp(target, expected, count) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void InstallShutdownGuard(uintptr_t address, const BYTE* expected, size_t count,
+    RwDestructorFn detour, RwDestructorFn& original, const char* label) {
+    void* target = reinterpret_cast<void*>(address);
+    if (!ShutdownGuardEntryMatches(target, expected, count)) {
+        OrcLogError("shutdown guard: %s entry changed; leaving other patch intact", label);
+        return;
+    }
+    MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original));
+    if (status != MH_OK) {
+        OrcLogError("shutdown guard: MH_CreateHook %s -> %s", label, MH_StatusToString(status));
+        return;
+    }
+    status = MH_EnableHook(target);
+    if (status != MH_OK) {
+        MH_RemoveHook(target);
+        original = nullptr;
+        OrcLogError("shutdown guard: MH_EnableHook %s -> %s", label, MH_StatusToString(status));
+        return;
+    }
+    OrcLogInfo("shutdown guard installed: %s", label);
 }
 
 static void EnsureRenderWareShutdownGuardsInstalled() {
     if (g_renderWareShutdownGuardsInstalled)
         return;
     g_renderWareShutdownGuardsInstalled = true;
-
-    MH_STATUS st = MH_Initialize();
-    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
-        OrcLogError("shutdown guard: MH_Initialize -> %s", MH_StatusToString(st));
+    const MH_STATUS status = MH_Initialize();
+    if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
+        OrcLogError("shutdown guard: MH_Initialize -> %s", MH_StatusToString(status));
         return;
     }
-
-    st = MH_CreateHook(reinterpret_cast<void*>(kAddr_RwRasterDestroy),
-        reinterpret_cast<void*>(&RwRasterDestroy_Detour),
-        reinterpret_cast<void**>(&g_RwRasterDestroy_Orig));
-    if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
-        OrcLogError("shutdown guard: MH_CreateHook RwRasterDestroy -> %s", MH_StatusToString(st));
-        return;
-    }
-
-    st = MH_EnableHook(reinterpret_cast<void*>(kAddr_RwRasterDestroy));
-    if (st != MH_OK && st != MH_ERROR_ENABLED)
-        OrcLogError("shutdown guard: MH_EnableHook RwRasterDestroy -> %s", MH_StatusToString(st));
-    else
-        OrcLogInfo("shutdown guard installed (RwRasterDestroy 0x%08X)", (unsigned)kAddr_RwRasterDestroy);
-
-    st = MH_CreateHook(reinterpret_cast<void*>(kAddr_HAnimDestructor),
-        reinterpret_cast<void*>(&HAnimDestructor_Detour),
-        reinterpret_cast<void**>(&g_HAnimDestructor_Orig));
-    if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
-        OrcLogError("shutdown guard: MH_CreateHook HAnimDestructor -> %s", MH_StatusToString(st));
-        return;
-    }
-
-    st = MH_EnableHook(reinterpret_cast<void*>(kAddr_HAnimDestructor));
-    if (st != MH_OK && st != MH_ERROR_ENABLED)
-        OrcLogError("shutdown guard: MH_EnableHook HAnimDestructor -> %s", MH_StatusToString(st));
-    else
-        OrcLogInfo("shutdown guard installed (HAnimDestructor 0x%08X)", (unsigned)kAddr_HAnimDestructor);
+    // Verified against the GTA executable from the 1TEST installation.
+    constexpr BYTE skin[] = {0xA1, 0xA8, 0x78, 0xC9, 0x00, 0x56, 0x57, 0x8B};
+    constexpr BYTE hanim[] = {0xA1, 0xC8, 0xB8, 0xC9, 0x00, 0x8B, 0x54, 0x24};
+    constexpr BYTE env[] = {0x56, 0x8B, 0x74, 0x24, 0x08, 0x57, 0x8B, 0x7C};
+    InstallShutdownGuard(kAddr_SkinGeometryDestructor, skin, sizeof(skin), &SkinGeometryDestructor_Detour,
+        g_skinGeometryDestructorOriginal, "skin geometry");
+    InstallShutdownGuard(kAddr_HAnimDestructor, hanim, sizeof(hanim), &HAnimDestructor_Detour,
+        g_hAnimDestructorOriginal, "HAnim frame");
+    InstallShutdownGuard(kAddr_EnvMaterialDestructor, env, sizeof(env), &EnvMaterialDestructor_Detour,
+        g_envMaterialDestructorOriginal, "environment material");
 }
 
 bool g_livePreviewWeaponsActive = false;
@@ -525,10 +541,7 @@ static void SetupDefaults() {
 static void ReadSectionFromIni(WeaponCfg& c, const char* section, const OrcIniDocument& doc) {
     auto F = [&](const char* key, float def) -> float {
         const std::string s = doc.GetString(section, key, "");
-        if (s.empty()) return def;
-        char* end = nullptr;
-        const float value = std::strtof(s.c_str(), &end);
-        return end != s.c_str() && std::isfinite(value) ? value : def;
+        return OrcIniFiniteFloat(s, def);
     };
     c.enabled = doc.GetInt(section, "Enabled", c.enabled ? 1 : 0) != 0;
     c.boneId = doc.GetInt(section, "Bone", c.boneId);
@@ -676,7 +689,7 @@ static float ClampConfigFloat(float value, float minValue, float maxValue, float
 static float ReadIniFloat(const char* section, const char* key, float fallback, const OrcIniDocument& doc) {
     const std::string s = doc.GetString(section, key, "");
     if (s.empty()) return fallback;
-    return static_cast<float>(atof(s.c_str()));
+    return OrcIniFiniteFloat(s, fallback);
 }
 
 static int ParseActivationVk(const char* text) {
@@ -1028,7 +1041,7 @@ static void AppendMainIniValues(std::vector<OrcIniValue>& values) {
     AddIniFloat(values, "Features", "CustomWeaponSoundDistantGain", g_weaponCustomSoundDistantGain, "%.2f");
     OrcWeaponAudioConfigAppendMainIniValues(values);
     OrcAppendSkinFeatureIniValues(values);
-    AddIniInt(values, "Features", "DebugLogLevel", static_cast<int>(g_orcLogLevel));
+    AddIniInt(values, "Features", "DebugLogLevel", static_cast<int>(g_orcLogLevel.load(std::memory_order_relaxed)));
     AddIniInt(values, "Features", "DebugLog", (g_orcLogLevel >= OrcLogLevel::Info) ? 1 : 0);
     AddIniInt(values, "Features", "HeldPoseDebug", g_heldPoseDebug ? 1 : 0);
     AddIniInt(values, "Features", "HeldWeaponTrace", g_heldWeaponTrace);
@@ -1417,7 +1430,8 @@ static const WeaponSkinPresetState* GetWeaponSkinPreset(const std::string& key, 
 
 void OrcWeaponSkinPresetDrainCompletedLoads() {
     OrcWeaponSkinPresetLoaded result;
-    while (OrcWeaponSkinPresetTryPopCompleted(result)) {
+    // Bound the amount of preset merging work in a single GTA frame.
+    for (unsigned applied = 0; applied < 8 && OrcWeaponSkinPresetTryPopCompleted(result); ++applied) {
         auto entry = g_weaponSkinPresets.find(result.skinKey);
         if (entry == g_weaponSkinPresets.end())
             continue;
@@ -2040,23 +2054,28 @@ static void RenderAttachmentScene(CPlayerPed* player,
     }
     if (!active) {
         if (renderObjects)
-            OrcObjectsWhenSkippingRenderNoActive();
+            OrcObjectsFinalizeFrame(objectUsed);
         g_attachmentScenePhase = "idle";
         return;
     }
 
     g_attachmentScenePhase = "rwStateCapture";
-    int oldCull, oldZT, oldZW, oldShade, oldFog;
-    int oldVertexAlpha, oldSrcBlend, oldDstBlend, oldAlphaRef;
-    RwRenderStateGet(rwRENDERSTATECULLMODE,     &oldCull);
-    RwRenderStateGet(rwRENDERSTATEZTESTENABLE,  &oldZT);
-    RwRenderStateGet(rwRENDERSTATEZWRITEENABLE, &oldZW);
-    RwRenderStateGet(rwRENDERSTATESHADEMODE,    &oldShade);
-    RwRenderStateGet(rwRENDERSTATEFOGENABLE,    &oldFog);
-    RwRenderStateGet(rwRENDERSTATEVERTEXALPHAENABLE, &oldVertexAlpha);
-    RwRenderStateGet(rwRENDERSTATESRCBLEND,          &oldSrcBlend);
-    RwRenderStateGet(rwRENDERSTATEDESTBLEND,         &oldDstBlend);
-    RwRenderStateGet(rwRENDERSTATEALPHATESTFUNCTIONREF, &oldAlphaRef);
+    int oldCull = 0, oldZT = 0, oldZW = 0, oldShade = 0, oldFog = 0;
+    int oldVertexAlpha = 0, oldSrcBlend = 0, oldDstBlend = 0, oldAlphaRef = 0;
+    if (!RwRenderStateGet(rwRENDERSTATECULLMODE, &oldCull) ||
+        !RwRenderStateGet(rwRENDERSTATEZTESTENABLE, &oldZT) ||
+        !RwRenderStateGet(rwRENDERSTATEZWRITEENABLE, &oldZW) ||
+        !RwRenderStateGet(rwRENDERSTATESHADEMODE, &oldShade) ||
+        !RwRenderStateGet(rwRENDERSTATEFOGENABLE, &oldFog) ||
+        !RwRenderStateGet(rwRENDERSTATEVERTEXALPHAENABLE, &oldVertexAlpha) ||
+        !RwRenderStateGet(rwRENDERSTATESRCBLEND, &oldSrcBlend) ||
+        !RwRenderStateGet(rwRENDERSTATEDESTBLEND, &oldDstBlend) ||
+        !RwRenderStateGet(rwRENDERSTATEALPHATESTFUNCTIONREF, &oldAlphaRef)) {
+        OrcLogInfoThrottled(965, 2000, "attachment scene: unable to capture D3D render state");
+        if (renderObjects) OrcObjectsFinalizeFrame(objectUsed);
+        g_attachmentScenePhase = "idle";
+        return;
+    }
 
     int v;
     __try {
@@ -2218,6 +2237,7 @@ static void OnInitRw() {
     // Stabilize that binding before a generated inline CALL can be misread as a pointer.
     (void)OrcSilentPatchCompatPoll();
     // DllMain других ASI уже завершились: цепляемся после их ранних hooks, а не даём им затереть наш entry.
+    EnsureRenderWareShutdownGuardsInstalled();
     OrcWeaponEnsureHeldHooksInstalled();
     OrcWeaponEnsureFireFxHooksInstalled();
     InstallWorldAttachmentHook();
@@ -2574,15 +2594,7 @@ static void OnShutdownRw() {
     OrcLogInfo("shutdownRw: releasing hooks and instances");
     overlay::Shutdown();
     samp_bridge::Shutdown();
-    // The game has already released textures used by some environment-map material plugins.
-    DWORD oldProt;
-    BYTE* p = reinterpret_cast<BYTE*>(0x5D95B0);
-    if (VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        *p = 0xC3;
-        FlushInstructionCache(GetCurrentProcess(), p, 1);
-        DWORD tmp;
-        VirtualProtect(p, 1, oldProt, &tmp);
-    }
+    // Verified destructor hooks now return their original object during late cleanup.
     OrcRestoreWeaponTextureOverrides();
     for (int i = 0; i < OrcWeaponSlotMax; i++) g_rendered[i] = {};
     OrcWeaponClearOtherPedsRendered();
@@ -2597,9 +2609,23 @@ static void OnShutdownRw() {
 // ----------------------------------------------------------------------------
 // Plugin entry
 // ----------------------------------------------------------------------------
+static bool g_supportedGame = false;
+static bool IsSupportedGtaExecutable() {
+    __try {
+        return GetModuleHandleW(nullptr) == reinterpret_cast<HMODULE>(0x400000) && plugin::IsGameVersion10us();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 class OrcOutFit {
 public:
     OrcOutFit() {
+        g_supportedGame = IsSupportedGtaExecutable();
+        if (!g_supportedGame) {
+            OutputDebugStringA("[OrcOutFit] Unsupported GTA executable; hooks not installed.\n");
+            return;
+        }
         // LoadConfig откладываем до первого кадра: к этому моменту DllMain уже
         // проставит g_iniPath через LogInit().
         Events::initRwEvent.after += &OnInitRw;
@@ -2614,16 +2640,15 @@ public:
         Events::pedRenderEvent.after += &OnPedRenderAfter;
         Events::d3dLostEvent += &OnD3dLost;
         Events::d3dResetEvent += &OnD3dReset;
-        // При shutdownRwEvent сцена уже частично разобрана, RpClumpDestroy на
-        // клонированных материалах падает в CCustomCarEnvMapPipeline::pluginEnvMatDestructorCB
-        // (env map plugin data ссылается на уже освобождённую текстуру).
-        // Патчим сам деструктор на RET — безвредно т.к. процесс всё равно завершается.
+        // Shutdown guards keep the RenderWare callback ABI intact after resource pools close.
         Events::shutdownRwEvent += &OnShutdownRw;
     }
 } g_plugin;
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        if (!g_supportedGame)
+            return TRUE;
         g_module = module;
         DisableThreadLibraryCalls(module);
         LogInit();
@@ -2632,7 +2657,6 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         // Hook before first drawing frame: `LoadWeaponObject` runs during boot weapon IDE loading.
         OrcWeaponsEnsureWeaponDatHookInstalled();
         EnsurePedDatHookInstalled();
-        EnsureRenderWareShutdownGuardsInstalled();
         OrcWeaponHudEnsureDrawWeaponIconHookInstalled();
         OrcTextureRemapInstallHooks();
         OrcSkinNativeInstallHooks();

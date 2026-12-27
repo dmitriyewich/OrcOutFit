@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
+#include <iterator>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -29,6 +31,7 @@
 #include "orc_attach.h"
 #include "orc_ini.h"
 #include "orc_ini_cache.h"
+#include "orc_numeric_parse.h"
 #include "orc_log.h"
 #include "orc_path.h"
 #include "orc_ped_assets.h"
@@ -96,19 +99,15 @@ std::vector<std::string> ParseNickCsv(const std::string& csv) {
 }
 
 static void CreateObjectIniStubIfMissing(const std::string& iniPath, const std::string& baseName) {
-    if (OrcFileExistsA(iniPath.c_str())) return;
-    FILE* f = fopen(iniPath.c_str(), "w");
-    if (!f) return;
-    fprintf(f,
-        "; OrcOutFit object \"%s\"\n"
+    if (OrcProbeFileA(iniPath.c_str()).presence != OrcFilePresence::Missing) return;
+    std::string text = "; OrcOutFit object \"" + baseName + "\"\n"
         "; Add one section per standard ped skin (ped.dat DFF name), e.g.:\n"
         "; [Skin.wmyclot]\n"
         "; Enabled=1\n"
-        "; Bone=%d\n"
+        "; Bone=" + std::to_string(BONE_R_THIGH) + "\n"
         "; OffsetX=0.000\n"
-        "; ...\n",
-        baseName.c_str(), BONE_R_THIGH);
-    fclose(f);
+        "; ...\n";
+    OrcCreateTextFileAtomic(iniPath.c_str(), text);
 }
 
 static std::vector<int> ParseWeaponTypesCsv(const char* csv) {
@@ -132,17 +131,13 @@ static std::vector<int> ParseWeaponTypesCsv(const char* csv) {
     return out;
 }
 
-static void WeaponTypesToCsv(const std::vector<int>& types, char* out, size_t outSize) {
-    if (!out || outSize == 0) return;
-    out[0] = 0;
-    bool first = true;
+static std::string WeaponTypesToCsv(const std::vector<int>& types) {
+    std::string result;
     for (int wt : types) {
-        char tmp[16];
-        _snprintf_s(tmp, _TRUNCATE, "%d", wt);
-        if (!first) strncat_s(out, outSize, ",", _TRUNCATE);
-        strncat_s(out, outSize, tmp, _TRUNCATE);
-        first = false;
+        if (!result.empty()) result += ',';
+        result += std::to_string(wt);
     }
+    return result;
 }
 
 static std::string ObjectSkinIniSection(const char* skinDffName) {
@@ -172,8 +167,7 @@ bool LoadObjectSkinParamsFromIni(const char* iniPath, const char* skinDffName, C
 
     auto F = [&](const char* key, float def) -> float {
         const std::string s = doc.GetString(sec.c_str(), key, "");
-        if (s.empty()) return def;
-        return static_cast<float>(atof(s.c_str()));
+        return OrcIniFiniteFloat(s, def);
     };
     out.enabled = doc.GetInt(sec.c_str(), "Enabled", out.enabled ? 1 : 0) != 0;
     out.boneId = doc.GetInt(sec.c_str(), "Bone", out.boneId);
@@ -183,10 +177,14 @@ bool LoadObjectSkinParamsFromIni(const char* iniPath, const char* skinDffName, C
     out.rx = F("RotationX", out.rx / D2R) * D2R;
     out.ry = F("RotationY", out.ry / D2R) * D2R;
     out.rz = F("RotationZ", out.rz / D2R) * D2R;
-    out.scale = F("Scale", out.scale);
-    out.scaleX = F("ScaleX", out.scaleX);
-    out.scaleY = F("ScaleY", out.scaleY);
-    out.scaleZ = F("ScaleZ", out.scaleZ);
+    const auto scale = [&](const char* key, float old) {
+        const float value = F(key, old);
+        return value > 0.0f && value <= 1000.0f ? value : old;
+    };
+    out.scale = scale("Scale", out.scale);
+    out.scaleX = scale("ScaleX", out.scaleX);
+    out.scaleY = scale("ScaleY", out.scaleY);
+    out.scaleZ = scale("ScaleZ", out.scaleZ);
 
     const std::string wcsv = doc.GetString(sec.c_str(), "Weapons", "");
     out.weaponTypes = ParseWeaponTypesCsv(wcsv.c_str());
@@ -197,6 +195,7 @@ bool LoadObjectSkinParamsFromIni(const char* iniPath, const char* skinDffName, C
 }
 
 struct ObjectSkinParamCacheEntry {
+    uint32_t lastPollMs = 0;
     bool found = false;
     CustomObjectSkinParams params{};
 };
@@ -233,9 +232,8 @@ bool SaveObjectSkinParamsToIni(const char* iniPath, const char* skinDffName, con
     AddIniFloat(values, sec.c_str(), "ScaleX", p.scaleX, "%.3f");
     AddIniFloat(values, sec.c_str(), "ScaleY", p.scaleY, "%.3f");
     AddIniFloat(values, sec.c_str(), "ScaleZ", p.scaleZ, "%.3f");
-    char wcsv[256];
-    WeaponTypesToCsv(p.weaponTypes, wcsv, sizeof(wcsv));
-    AddIniValue(values, sec.c_str(), "Weapons", wcsv);
+    const std::string wcsv = WeaponTypesToCsv(p.weaponTypes);
+    AddIniValue(values, sec.c_str(), "Weapons", wcsv.c_str());
     AddIniValue(values, sec.c_str(), "WeaponsMode", p.weaponRequireAll ? "all" : "any");
     AddIniInt(values, sec.c_str(), "HideWeapons", p.hideSelectedWeapons ? 1 : 0);
     if (!OrcIniWriteValues(iniPath, "; OrcOutFit custom object config.\n\n", values)) {
@@ -257,13 +255,15 @@ static bool ResolveObjectSkinParamsCached(const std::string& iniPath, const std:
     }
     const std::string key = OrcToLowerAscii(iniPath) + "\x1e" + OrcToLowerAscii(skinDff);
     auto it = g_objectSkinParamCache.find(key);
-    if (it != g_objectSkinParamCache.end()) {
+    const uint32_t now = GetTickCount();
+    if (it != g_objectSkinParamCache.end() && now - it->second.lastPollMs < 2000u) {
         if (!it->second.found) return false;
         out = it->second.params;
         return true;
     }
 
     ObjectSkinParamCacheEntry entry{};
+    entry.lastPollMs = now;
     if (!LoadObjectSkinParamsFromIni(iniPath.c_str(), skinDff.c_str(), entry.params)) {
         g_objectSkinParamCache[key] = entry;
         return false;
@@ -396,10 +396,15 @@ static bool SaveStandardObjectListToIni(const std::vector<StandardObjectSlotCfg>
 }
 
 void LoadStandardObjectsFromIni() {
-    g_standardObjects.clear();
-    InvalidateStandardObjectSkinParamCache();
     const std::string path = StandardObjectsIniPath();
-    if (!OrcFileExistsA(path.c_str())) return;
+    const auto presence = OrcProbeFileA(path.c_str()).presence;
+    if (presence == OrcFilePresence::Missing) {
+        g_standardObjects.clear();
+        InvalidateStandardObjectSkinParamCache();
+        return;
+    }
+    if (presence != OrcFilePresence::Present) return;
+    std::vector<StandardObjectSlotCfg> next;
 
     const OrcIniDocument* doc = OrcIniCacheGet(path.c_str());
     if (!doc || !doc->IsLoaded()) return;
@@ -415,8 +420,10 @@ void LoadStandardObjectsFromIni() {
         StandardObjectSlotCfg cfg;
         cfg.modelId = modelId;
         cfg.slot = slot;
-        g_standardObjects.push_back(cfg);
+        next.push_back(cfg);
     }
+    g_standardObjects.swap(next);
+    InvalidateStandardObjectSkinParamCache();
     OrcLogInfo("LoadStandardObjectsFromIni: %zu entries from %s", g_standardObjects.size(), path.c_str());
 }
 
@@ -470,8 +477,7 @@ bool LoadStandardObjectSkinParamsFromIni(int modelId, int slot, const char* skin
 
     auto F = [&](const char* key, float def) -> float {
         const std::string s = doc.GetString(sec.c_str(), key, "");
-        if (s.empty()) return def;
-        return static_cast<float>(atof(s.c_str()));
+        return OrcIniFiniteFloat(s, def);
     };
     out.enabled = doc.GetInt(sec.c_str(), "Enabled", out.enabled ? 1 : 0) != 0;
     out.boneId = doc.GetInt(sec.c_str(), "Bone", out.boneId);
@@ -481,10 +487,14 @@ bool LoadStandardObjectSkinParamsFromIni(int modelId, int slot, const char* skin
     out.rx = F("RotationX", out.rx / D2R) * D2R;
     out.ry = F("RotationY", out.ry / D2R) * D2R;
     out.rz = F("RotationZ", out.rz / D2R) * D2R;
-    out.scale = F("Scale", out.scale);
-    out.scaleX = F("ScaleX", out.scaleX);
-    out.scaleY = F("ScaleY", out.scaleY);
-    out.scaleZ = F("ScaleZ", out.scaleZ);
+    const auto scale = [&](const char* key, float old) {
+        const float value = F(key, old);
+        return value > 0.0f && value <= 1000.0f ? value : old;
+    };
+    out.scale = scale("Scale", out.scale);
+    out.scaleX = scale("ScaleX", out.scaleX);
+    out.scaleY = scale("ScaleY", out.scaleY);
+    out.scaleZ = scale("ScaleZ", out.scaleZ);
 
     const std::string wcsv = doc.GetString(sec.c_str(), "Weapons", "");
     out.weaponTypes = ParseWeaponTypesCsv(wcsv.c_str());
@@ -495,6 +505,7 @@ bool LoadStandardObjectSkinParamsFromIni(int modelId, int slot, const char* skin
 }
 
 struct StandardObjectSkinParamCacheEntry {
+    uint32_t lastPollMs = 0;
     bool found = false;
     CustomObjectSkinParams params{};
 };
@@ -525,13 +536,15 @@ static bool ResolveStandardObjectSkinParamsCached(int modelId, int slot, const s
 
     const std::string key = StandardObjectSlotKey(modelId, slot) + "\x1e" + OrcToLowerAscii(skinDff);
     auto it = g_standardObjectSkinParamCache.find(key);
-    if (it != g_standardObjectSkinParamCache.end()) {
+    const uint32_t now = GetTickCount();
+    if (it != g_standardObjectSkinParamCache.end() && now - it->second.lastPollMs < 2000u) {
         if (!it->second.found) return false;
         out = it->second.params;
         return true;
     }
 
     StandardObjectSkinParamCacheEntry entry{};
+    entry.lastPollMs = now;
     if (!LoadStandardObjectSkinParamsFromIni(modelId, slot, skinDff.c_str(), entry.params)) {
         g_standardObjectSkinParamCache[key] = entry;
         return false;
@@ -572,9 +585,8 @@ bool SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDf
     AddIniFloat(values, sec.c_str(), "ScaleX", p.scaleX, "%.3f");
     AddIniFloat(values, sec.c_str(), "ScaleY", p.scaleY, "%.3f");
     AddIniFloat(values, sec.c_str(), "ScaleZ", p.scaleZ, "%.3f");
-    char wcsv[256];
-    WeaponTypesToCsv(p.weaponTypes, wcsv, sizeof(wcsv));
-    AddIniValue(values, sec.c_str(), "Weapons", wcsv);
+    const std::string wcsv = WeaponTypesToCsv(p.weaponTypes);
+    AddIniValue(values, sec.c_str(), "Weapons", wcsv.c_str());
     AddIniValue(values, sec.c_str(), "WeaponsMode", p.weaponRequireAll ? "all" : "any");
     AddIniInt(values, sec.c_str(), "HideWeapons", p.hideSelectedWeapons ? 1 : 0);
     if (!OrcIniWriteValues(path.c_str(), "; OrcOutFit standard game object config.\n\n", values)) {
@@ -586,120 +598,138 @@ bool SaveStandardObjectSkinParamsToIni(int modelId, int slot, const char* skinDf
     return true;
 }
 
+static bool g_objectTxdPoolFull = false;
+
 static void DestroyCustomObjectInstance(CustomObjectCfg& o) {
-    if (!o.rwObject) return;
-    if (o.rwObject->type == rpCLUMP) {
-        RpClumpDestroy(reinterpret_cast<RpClump*>(o.rwObject));
-    } else if (o.rwObject->type == rpATOMIC) {
-        auto* a = reinterpret_cast<RpAtomic*>(o.rwObject);
-        RwFrame* f = RpAtomicGetFrame(a);
-        RpAtomicDestroy(a);
-        if (f) RwFrameDestroy(f);
+    OrcDestroyRwObjectInstance(o.rwObject);
+    OrcReleasePrivateTxdSlot(o.txdSlot);
+    o.txdSlot = -1;
+}
+
+static bool LoadObjectDictionary(int slot, const char* path) {
+    RwStream* stream = nullptr;
+    bool loaded = false;
+    __try {
+        __try {
+            stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, const_cast<char*>(path));
+            if (stream) loaded = CTxdStore::LoadTxd(slot, stream);
+        } __finally {
+            if (stream) RwStreamClose(stream, nullptr);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        OrcLogInfoThrottled(963, 2000, "object TXD stream SEH ex=0x%08X", GetExceptionCode());
     }
-    o.rwObject = nullptr;
+    return loaded;
+}
+
+static RpClump* ReadObjectClump(int slot, const char* path) {
+    RwStream* stream = nullptr;
+    RpClump* clump = nullptr;
+    RwTexDictionary* previous = RwTexDictionaryGetCurrent();
+    __try {
+        __try {
+            CTxdStore::SetCurrentTxd(slot);
+            stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, const_cast<char*>(path));
+            if (stream && RwStreamFindChunk(stream, rwID_CLUMP, nullptr, nullptr))
+                clump = RpClumpStreamRead(stream);
+        } __finally {
+            RwTexDictionarySetCurrent(previous);
+            if (stream) RwStreamClose(stream, nullptr);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        OrcLogInfoThrottled(964, 2000, "object DFF stream SEH ex=0x%08X", GetExceptionCode());
+    }
+    return clump;
 }
 
 static bool EnsureCustomModelLoaded(CustomObjectCfg& o) {
-    if (o.rwObject) return true;
-    if (!OrcFileExistsA(o.dffPath.c_str())) {
-        static std::unordered_set<std::string> s_once;
-        if (s_once.insert(o.name).second)
-            OrcLogError("object \"%s\": DFF missing %s", o.name.c_str(), o.dffPath.c_str());
-        return false;
-    }
-    if (o.txdPath.empty() || !OrcFileExistsA(o.txdPath.c_str())) {
+    const uint32_t now = GetTickCount();
+    if (o.rwObject) { o.lastUseAt = now; return true; }
+    if (o.retryLoadAt && static_cast<int32_t>(o.retryLoadAt - now) > 0) return false;
+    auto fail = [&](const char* reason) {
+        o.retryLoadAt = now + 2000u;
         if (!o.txdMissingLogged) {
             o.txdMissingLogged = true;
-            OrcLogError("object \"%s\": TXD missing or invalid path", o.name.c_str());
+            OrcLogError("object %s: %s", o.name.c_str(), reason);
         }
         return false;
+    };
+    if (!OrcFileExistsA(o.dffPath.c_str())) return fail("DFF missing");
+    if (!OrcFileExistsA(o.txdPath.c_str())) return fail("TXD missing");
+    auto* pool = CTxdStore::ms_pTxdPool;
+    if (!pool || !pool->GetNoOfFreeSpaces()) {
+        g_objectTxdPoolFull = true;
+        return fail("TXD pool full or not ready");
     }
-
-    int txdSlot = CTxdStore::FindTxdSlot(o.name.c_str());
-    if (txdSlot == -1) txdSlot = CTxdStore::AddTxdSlot(o.name.c_str());
-    if (txdSlot == -1) {
-        OrcLogError("object \"%s\": CTxdStore::AddTxdSlot failed", o.name.c_str());
-        return false;
+    // Never use FindTxdSlot(name): user object names can equal native GTA TXDs.
+    const int slot = CTxdStore::AddTxdSlot("orcoutfit_object");
+    if (slot < 0) return fail("TXD slot allocation failed");
+    if (!LoadObjectDictionary(slot, o.txdPath.c_str())) {
+        CTxdStore::RemoveTxdSlot(slot);
+        return fail("TXD load failed");
     }
-    bool txdOk = false;
-    RwStream* txdStream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, (void*)o.txdPath.c_str());
-    if (txdStream) {
-        txdOk = CTxdStore::LoadTxd(txdSlot, txdStream);
-        RwStreamClose(txdStream, nullptr);
+    CTxdStore::AddRef(slot);
+    o.txdSlot = slot;
+    auto* clump = ReadObjectClump(slot, o.dffPath.c_str());
+    o.rwObject = reinterpret_cast<RwObject*>(clump);
+    if (!clump || !RpClumpGetFrame(clump)) {
+        DestroyCustomObjectInstance(o);
+        return fail("DFF clump load failed");
     }
-    if (!txdOk) {
-        if (!o.txdMissingLogged) {
-            o.txdMissingLogged = true;
-            OrcLogError("object \"%s\": LoadTxd failed", o.name.c_str());
-        }
-        return false;
-    }
-    o.txdSlot = txdSlot;
-    CTxdStore::PushCurrentTxd();
-    CTxdStore::SetCurrentTxd(txdSlot);
-
-    RwStream* stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, (void*)o.dffPath.c_str());
-    if (!stream) {
-        CTxdStore::PopCurrentTxd();
-        OrcLogError("object \"%s\": RwStreamOpen DFF failed", o.name.c_str());
-        return false;
-    }
-
-    bool ok = false;
-    if (RwStreamFindChunk(stream, rwID_CLUMP, nullptr, nullptr)) {
-        RpClump* readClump = RpClumpStreamRead(stream);
-        if (readClump) {
-            o.rwObject = reinterpret_cast<RwObject*>(readClump);
-            RpClumpForAllAtomics(readClump, OrcInitAttachmentAtomicCB, nullptr);
-            ok = true;
-            OrcLogInfo("object \"%s\": clump loaded", o.name.c_str());
-        }
-    } else
-        OrcLogError("object \"%s\": DFF has no CLUMP chunk", o.name.c_str());
-    RwStreamClose(stream, nullptr);
-    CTxdStore::PopCurrentTxd();
-    return ok;
+    RpClumpForAllAtomics(clump, OrcInitAttachmentAtomicCB, nullptr);
+    o.txdMissingLogged = false;
+    o.retryLoadAt = 0;
+    o.lastUseAt = now;
+    OrcLogInfo("object %s: private TXD and clump loaded", o.name.c_str());
+    return true;
 }
 
 void DiscoverCustomObjectsAndEnsureIni() {
-    for (auto& o : g_customObjects) DestroyCustomObjectInstance(o);
-    g_customObjects.clear();
-    InvalidateObjectSkinParamCache();
-
-    DWORD attr = GetFileAttributesA(g_gameObjDir);
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        static bool s_logged = false;
-        if (!s_logged) {
-            s_logged = true;
-            OrcLogInfo("Objects folder missing or not a directory: %s", g_gameObjDir);
+    std::vector<CustomObjectCfg> next;
+    const DWORD attr = GetFileAttributesA(g_gameObjDir);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            OrcLogError("Objects scan unavailable: error=%lu; keeping previous objects", error);
+            return;
         }
+    } else if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        OrcLogError("Objects path is not a directory; keeping previous objects");
         return;
+    } else {
+        const std::string dir = g_gameObjDir;
+        WIN32_FIND_DATAA fd{};
+        const HANDLE h = FindFirstFileA(OrcJoinPath(dir, "*.*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+                OrcLogError("Objects scan failed; keeping previous objects");
+                return;
+            }
+        } else {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                const std::string fname(fd.cFileName);
+                if (OrcLowerExt(fname) != ".dff") continue;
+                CustomObjectCfg o;
+                o.name = OrcBaseNameNoExt(fname);
+                o.dffPath = OrcJoinPath(dir, fname);
+                o.txdPath = OrcFindBestTxdPath(dir, o.name);
+                o.iniPath = OrcJoinPath(dir, o.name + ".ini");
+                next.push_back(std::move(o));
+            } while (FindNextFileA(h, &fd));
+            const DWORD error = GetLastError();
+            FindClose(h);
+            if (error != ERROR_NO_MORE_FILES) {
+                OrcLogError("Objects scan interrupted: error=%lu; keeping previous objects", error);
+                return;
+            }
+        }
     }
-
-    std::string dir = g_gameObjDir;
-    std::string mask = OrcJoinPath(dir, "*.*");
-    WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA(mask.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-
-    int foundDff = 0;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::string fname = fd.cFileName;
-        if (OrcLowerExt(fname) != ".dff") continue;
-
-        const std::string base = OrcBaseNameNoExt(fname);
-        CustomObjectCfg o;
-        o.name = base;
-        o.dffPath = OrcJoinPath(dir, fname);
-        o.txdPath = OrcFindBestTxdPath(dir, base);
-        o.iniPath = OrcJoinPath(dir, base + ".ini");
-        CreateObjectIniStubIfMissing(o.iniPath, base);
-        g_customObjects.push_back(o);
-        foundDff++;
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    OrcLogInfo("DiscoverCustomObjects: %d DFF in %s", foundDff, g_gameObjDir);
+    for (auto& o : next) CreateObjectIniStubIfMissing(o.iniPath, o.name);
+    for (auto& o : g_customObjects) DestroyCustomObjectInstance(o);
+    InvalidateObjectSkinParamCache();
+    g_customObjects.swap(next);
+    OrcLogInfo("DiscoverCustomObjects: %zu DFF in %s", g_customObjects.size(), g_gameObjDir);
 }
 
 
@@ -770,13 +800,10 @@ static void DestroyStandardObjectInstancesForSlot(int modelId, int slot) {
 static bool PedHasWeaponType(CPed* ped, int wt) {
     if (!ped || wt <= 0) return false;
     if (g_cfg.empty() || wt >= (int)g_cfg.size()) return false;
-    for (int s = 0; s < 13; s++) {
-        auto& w = ped->m_aWeapons[s];
-        if ((int)w.m_eWeaponType != wt) continue;
-        CWeaponInfo* wi = CWeaponInfo::GetWeaponInfo(static_cast<eWeaponType>(wt), 1);
-        bool needsAmmo = wi && wi->m_nSlot >= 2 && wi->m_nSlot <= 9;
-        if (needsAmmo && w.m_nAmmoTotal == 0) return false;
-        return true;
+    for (size_t s = 0; s < std::size(ped->m_aWeapons); ++s) {
+        const auto& w = ped->m_aWeapons[s];
+        if (static_cast<int>(w.m_eWeaponType) == wt && ((s < 2 || s > 9) || w.m_nAmmoTotal > 0))
+            return true;
     }
     return false;
 }
@@ -800,6 +827,7 @@ static bool ShouldRenderObjectForPedWithParams(CPed* ped, const CustomObjectSkin
 
 static void ApplyObjectWeaponSuppression(CPed* ped, std::vector<char>* suppress) {
     if (!ped || !suppress || (!g_renderCustomObjects && !g_renderStandardObjects)) return;
+    if (!g_renderAllPedsObjects && ped != FindPlayerPed(0)) return;
     auto applyParams = [&](const CustomObjectSkinParams& p) {
         if (!p.hideSelectedWeapons) return;
         if (p.weaponTypes.empty()) return;
@@ -809,15 +837,19 @@ static void ApplyObjectWeaponSuppression(CPed* ped, std::vector<char>* suppress)
             (*suppress)[wt] = 1;
         }
     };
-    if (g_renderCustomObjects) for (const auto& o : g_customObjects) {
+    if (g_renderCustomObjects) for (auto& o : g_customObjects) {
         CustomObjectSkinParams p;
-        if (!ResolveObjectSkinParamsForPed(o.iniPath, ped, p)) continue;
+        if (!ResolveObjectSkinParamsForPed(o.iniPath, ped, p) || !p.hideSelectedWeapons ||
+            !ShouldRenderObjectForPedWithParams(ped, p) || !OrcGetBoneMatrix(ped, p.boneId) || !EnsureCustomModelLoaded(o))
+            continue;
         applyParams(p);
     }
     if (g_renderStandardObjects) for (const auto& o : g_standardObjects) {
         CustomObjectSkinParams p;
-        if (!ResolveStandardObjectSkinParamsForPed(o.modelId, o.slot, ped, p)) continue;
-        applyParams(p);
+        if (!ResolveStandardObjectSkinParamsForPed(o.modelId, o.slot, ped, p) || !p.hideSelectedWeapons ||
+            !ShouldRenderObjectForPedWithParams(ped, p) || !OrcGetBoneMatrix(ped, p.boneId)) continue;
+        const auto* mi = GetExistingStandardObjectModelInfo(o.modelId);
+        if (mi && mi->m_pRwObject && CStreaming::HasModelLoaded(o.modelId)) applyParams(p);
     }
 }
 
@@ -905,9 +937,9 @@ static RenderedStandardObject* EnsureStandardObjectInstance(CPed* ped, const Sta
     RwObject* inst = mi->CreateInstance(&mtx);
     if (!inst) return nullptr;
     if (inst->type == rpCLUMP) {
-        RpClumpForAllAtomics(reinterpret_cast<RpClump*>(inst), OrcInitAttachmentAtomicCB, nullptr);
+        RpClumpForAllAtomics(reinterpret_cast<RpClump*>(inst), OrcInitAtomicCB, nullptr);
     } else if (inst->type == rpATOMIC) {
-        OrcInitAttachmentAtomicCB(reinterpret_cast<RpAtomic*>(inst), nullptr);
+        OrcInitAtomicCB(reinterpret_cast<RpAtomic*>(inst), nullptr);
     } else {
         return nullptr;
     }
@@ -958,15 +990,7 @@ static void RenderStandardObject(CPed* ped, const StandardObjectSlotCfg& cfg, co
     CVector lightPos = { bone->pos.x, bone->pos.y, bone->pos.z };
     OrcApplyAttachmentLightingForPed(ped, lightPos);
 
-    if (rendered->rwObject->type == rpCLUMP) {
-        auto* clump = reinterpret_cast<RpClump*>(rendered->rwObject);
-        if (!clump) return;
-        RpClumpForAllAtomics(clump, OrcPrepAtomicCB, nullptr);
-        RpClumpRender(clump);
-    } else {
-        OrcPrepAtomicCB(atomic, nullptr);
-        atomic->renderCallBack(atomic);
-    }
+    OrcDrawStockAttachment(rendered->rwObject);
 }
 
 void OrcObjectsBeginFrame() {
@@ -1059,9 +1083,14 @@ void OrcObjectsRenderForRemotePed(CPed* ped, std::vector<char>& objectUsed) {
 
 void OrcObjectsFinalizeFrame(std::vector<char>& objectUsed) {
     if (g_renderCustomObjects) {
+        const uint32_t now = GetTickCount();
+        const uint32_t idleMs = g_objectTxdPoolFull ? 250u : 5000u;
         for (size_t oi = 0; oi < g_customObjects.size(); ++oi) {
-            if (!objectUsed[oi]) DestroyCustomObjectInstance(g_customObjects[oi]);
+            auto& o = g_customObjects[oi];
+            if (!objectUsed[oi] && o.rwObject && now - o.lastUseAt >= idleMs)
+                DestroyCustomObjectInstance(o);
         }
+        g_objectTxdPoolFull = false;
     } else {
         for (auto& o : g_customObjects) DestroyCustomObjectInstance(o);
     }
@@ -1079,10 +1108,6 @@ void OrcObjectsFinalizeFrame(std::vector<char>& objectUsed) {
     }
 }
 
-void OrcObjectsWhenSkippingRenderNoActive() {
-    if (!g_renderStandardObjects || g_standardObjects.empty())
-        DestroyAllStandardObjectInstances();
-}
 
 void OrcObjectsDestroyAllStandardInstances() {
     DestroyAllStandardObjectInstances();

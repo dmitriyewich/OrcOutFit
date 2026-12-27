@@ -155,7 +155,7 @@ const char* OrcGetSelectedManualSkinDffName();
 OrcResolvedPedSkin OrcResolveSkinForPed(CPed* ped, CPlayerPed* localPlayer);
 OrcResolvedPedSkin OrcResolveSkinForPedModel(CPed* ped, CPlayerPed* localPlayer, int baseModelId);
 bool OrcEnsureCustomSkinLoaded(CustomSkinCfg& s);
-void OrcReleaseCustomSkinTxd(int txdSlot);
+void OrcReleasePrivateTxdSlot(int txdSlot);
 void OrcSkinsReleaseAssets();
 void OrcSkinsShutdown();
 void OrcReleasePedRandomSkinChoice(CPed* ped);
@@ -246,7 +246,6 @@ void OrcObjectsPrepassLocalPlayer(CPlayerPed* player, int& active, std::vector<c
 void OrcObjectsRenderLocalPlayer(CPlayerPed* player, std::vector<char>& objectUsed);
 void OrcObjectsRenderForRemotePed(CPed* ped, std::vector<char>& objectUsed);
 void OrcObjectsFinalizeFrame(std::vector<char>& objectUsed);
-void OrcObjectsWhenSkippingRenderNoActive();
 void OrcObjectsShutdown();
 StandardSkinCfg* OrcGetStandardSkinCfgByModelId(int modelId, bool createIfMissing);
 

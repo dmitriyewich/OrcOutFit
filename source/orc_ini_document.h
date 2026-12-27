@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+inline constexpr std::size_t kOrcMaxIniBytes = 8u * 1024u * 1024u;
+
 // UTF-8 INI через SimpleIni (SI_NO_CONVERSION в .cpp), семантика GetString/GetInt
 // близка к WinAPI GetPrivateProfile* для миграции LoadConfig (этап 2+).
 

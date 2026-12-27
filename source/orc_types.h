@@ -57,6 +57,8 @@ struct CustomObjectCfg {
     int txdSlot = -1;
     RwObject* rwObject = nullptr;
     bool txdMissingLogged = false;
+    uint32_t retryLoadAt = 0;
+    uint32_t lastUseAt = 0;
     bool  enabled = true;
     int   boneId = BONE_R_THIGH;
     float x = 0.0f, y = 0.0f, z = 0.0f;

@@ -9,6 +9,7 @@
 #include "orc_app.h"
 #include "orc_ini.h"
 #include "orc_ini_document.h"
+#include "orc_numeric_parse.h"
 #include "orc_path.h"
 #include "orc_weapon_audio_internal.h"
 
@@ -70,24 +71,7 @@ OrcAudioClassSettingsArray g_audioClasses = OrcBuiltinClasses();
 std::unordered_map<std::string, OrcAudioStemSettings> g_stemSettings;
 
 std::optional<float> OrcReadAudioNumber(const OrcIniDocument& doc, const char* key) {
-    const std::string value = doc.GetString(kWeaponAudioSection, key, "");
-    const char* begin = value.data();
-    const char* end = begin + value.size();
-    while (begin != end && (*begin == ' ' || *begin == '\t'))
-        ++begin;
-    if (begin != end && *begin == '+')
-        ++begin;
-
-    float number = 0.0f;
-    auto parsed = std::from_chars(begin, end, number);
-    if (parsed.ec != std::errc{} || !std::isfinite(number))
-        return std::nullopt;
-
-    while (parsed.ptr != end && (*parsed.ptr == ' ' || *parsed.ptr == '\t'))
-        ++parsed.ptr;
-    if (parsed.ptr != end && *parsed.ptr != ';' && *parsed.ptr != '#')
-        return std::nullopt;
-    return number;
+    return OrcParseIniFloat(doc.GetString(kWeaponAudioSection, key, ""));
 }
 
 std::optional<bool> OrcReadAudioFlag(const OrcIniDocument& doc, const char* key) {

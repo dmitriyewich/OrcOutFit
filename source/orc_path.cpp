@@ -14,13 +14,21 @@ bool OrcFileExistsA(const char* path) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-uint64_t OrcFileLastWriteUtcTicks(const char* path) {
-    if (!path || !path[0]) return 0;
+OrcFileSnapshot OrcProbeFileA(const char* path) {
+    if (!path || !path[0]) return {OrcFilePresence::Unavailable, 0};
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad))
-        return 0;
-    return (uint64_t)fad.ftLastWriteTime.dwLowDateTime |
-           ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32u);
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+        const DWORD error = GetLastError();
+        return {error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+            ? OrcFilePresence::Missing : OrcFilePresence::Unavailable, 0};
+    }
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return {OrcFilePresence::Unavailable, 0};
+    return {OrcFilePresence::Present, static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime) |
+        (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32u)};
+}
+
+uint64_t OrcFileLastWriteUtcTicks(const char* path) {
+    return OrcProbeFileA(path).writeTicks;
 }
 
 std::string OrcBaseNameNoExt(const std::string& file) {
@@ -33,7 +41,8 @@ std::string OrcBaseNameNoExt(const std::string& file) {
 
 std::string OrcLowerExt(const std::string& file) {
     size_t dot = file.find_last_of('.');
-    if (dot == std::string::npos) return {};
+    const size_t slash = file.find_last_of("\\/");
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return {};
     std::string ext = file.substr(dot);
     for (char& c : ext) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -68,8 +77,10 @@ std::string OrcFindBestTxdPath(const std::string& dir, const std::string& base) 
         }
         if (fallbackSingle.empty()) fallbackSingle = OrcJoinPath(dir, fname);
     } while (FindNextFileA(h, &fd));
+    const DWORD enumerationError = GetLastError();
     FindClose(h);
 
+    if (enumerationError != ERROR_NO_MORE_FILES) return {};
     if (txdCount == 1) return fallbackSingle;
     return {};
 }

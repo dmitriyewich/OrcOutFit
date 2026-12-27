@@ -11,7 +11,7 @@
 #include <mutex>
 #include <vector>
 
-OrcLogLevel g_orcLogLevel = OrcLogLevel::Off;
+std::atomic<OrcLogLevel> g_orcLogLevel{OrcLogLevel::Off};
 
 static char s_logPath[MAX_PATH] = {};
 static wchar_t s_logPathWide[MAX_PATH] = {};
@@ -265,15 +265,18 @@ void OrcLogInfoThrottled(int slot, unsigned intervalMs, const char* fmt, ...) {
     enum { kMaxSlots = 1024 };
     if (slot < 0 || slot >= kMaxSlots)
         slot = 0;
+    static std::mutex throttleMutex;
     static DWORD s_lastTick[kMaxSlots] = {};
     static unsigned char s_seen[kMaxSlots] = {};
-    const DWORD now = GetTickCount();
-    const DWORD elapsed =
-        (s_seen[slot] && now >= s_lastTick[slot]) ? (now - s_lastTick[slot]) : intervalMs;
-    if (s_seen[slot] && elapsed < intervalMs)
-        return;
-    s_seen[slot] = 1;
-    s_lastTick[slot] = now;
+    {
+        // The D3D installer and game thread both log; serialize the throttle state.
+        std::lock_guard<std::mutex> lock(throttleMutex);
+        const DWORD now = GetTickCount();
+        if (s_seen[slot] && now - s_lastTick[slot] < intervalMs)
+            return;
+        s_seen[slot] = 1;
+        s_lastTick[slot] = now;
+    }
     va_list ap;
     va_start(ap, fmt);
     OrcWriteLine('I', fmt, ap);

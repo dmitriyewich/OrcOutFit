@@ -774,7 +774,7 @@ void OrcUiDraw() {
             ImGui::EndDisabled();
             mainChanged |= OrcUiCheckbox("skin_always_selected", T(OrcTextId::SkinAlwaysSelectedForMe), &g_skinLocalPreferSelected);
             ImGui::TextWrapped("%s", T(OrcTextId::SkinAlwaysSelectedHint));
-            int logCombo = static_cast<int>(g_orcLogLevel);
+            int logCombo = static_cast<int>(g_orcLogLevel.load(std::memory_order_relaxed));
             const OrcTextId logLabels[] = { OrcTextId::LogOff, OrcTextId::LogErrorsOnly, OrcTextId::LogInfoFull };
             if (logCombo < 0) logCombo = 0;
             if (logCombo > 2) logCombo = 2;

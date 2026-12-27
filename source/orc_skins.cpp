@@ -301,7 +301,7 @@ static void EnsureCustomSkinNickLookup() {
     g_customSkinLookupDirty = false;
 }
 
-void OrcReleaseCustomSkinTxd(int txdSlot) {
+void OrcReleasePrivateTxdSlot(int txdSlot) {
     auto* pool = CTxdStore::ms_pTxdPool;
     if (!pool || txdSlot < 0 || txdSlot >= pool->m_nSize)
         return;
@@ -323,7 +323,7 @@ static void DestroyCustomSkinInstance(CustomSkinCfg& s) {
     if (s.rwObject)
         g_loadedCustomSkins.erase(&s);
     OrcDestroyRwObjectInstance(s.rwObject);
-    OrcReleaseCustomSkinTxd(s.txdSlot);
+    OrcReleasePrivateTxdSlot(s.txdSlot);
     s.txdSlot = -1;
     s.retryLoadAt = 0;
 }

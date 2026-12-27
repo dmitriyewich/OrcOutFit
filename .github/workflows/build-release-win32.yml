@@ -12,6 +12,7 @@ on:
   push:
     branches:
       - main
+      - 'dot/**'
   workflow_dispatch:
   release:
     types:
@@ -31,10 +32,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run portable runtime policy tests
+      - name: Checkout the INI parser dependency
+        run: git submodule update --init --depth 1 source/external/simpleini
+      - name: Run portable runtime and INI tests
         run: |
           g++ -std=c++17 -pthread -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I source tests/runtime_policy_tests.cpp -o /tmp/orc-tests
           /tmp/orc-tests
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I source -I source/external/simpleini tests/ini_parser_tests.cpp source/orc_ini_document.cpp source/orc_ini_held.cpp -o /tmp/orc-ini-tests
+          /tmp/orc-ini-tests
 
   debug:
     # Release packaging must remain a single-file ZIP of Release only.

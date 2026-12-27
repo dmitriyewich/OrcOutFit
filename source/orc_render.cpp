@@ -9,6 +9,7 @@
 #include "orc_log.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 
 static bool OrcRwPointerLooksReadable(const void* ptr) {
@@ -31,9 +32,7 @@ void OrcApplyAttachmentLightingForPed(CPed* ped, const CVector& sampleWorldPos) 
     float totalLighting = 0.0f;
     const float mult = CPointLights::GenerateLightsAffectingObject(&sampleWorldPos, &totalLighting, ped);
     (void)totalLighting;
-    float v = mult * 0.5f;
-    if (v > 1.0f) v = 1.0f;
-    if (v < 0.0f) v = 0.0f;
+    const float v = std::isfinite(mult) ? std::clamp(mult * 0.5f, 0.0f, 1.0f) : 1.0f;
     SetLightColoursForPedsCarsAndObjects(v);
 }
 

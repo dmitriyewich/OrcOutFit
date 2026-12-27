@@ -1,4 +1,5 @@
 #include "orc_ini.h"
+#include "orc_ini_document.h"
 
 #include <windows.h>
 
@@ -40,7 +41,7 @@ static bool IniReadWholeFile(const char* path, std::string& out) {
         return false;
     }
     const long len = ftell(f);
-    if (len < 0) {
+    if (len < 0 || static_cast<unsigned long>(len) > kOrcMaxIniBytes) {
         fclose(f);
         return false;
     }
@@ -58,8 +59,10 @@ static bool IniReadWholeFile(const char* path, std::string& out) {
             return false;
         }
     }
+    const bool stable = fgetc(f) == EOF && !ferror(f);
     fclose(f);
-    return true;
+    if (!stable) out.clear();
+    return stable;
 }
 
 static constexpr char kIniUtf8Bom[] = "\xef\xbb\xbf";
@@ -134,7 +137,7 @@ static bool IniParseKey(const std::string& line, std::string& key) {
 }
 
 static bool WriteTextFileAtomic(const char* path, const std::string& text, DWORD moveFlags) {
-    if (!path || !path[0])
+    if (!path || !path[0] || text.size() > kOrcMaxIniBytes)
         return false;
 
     char target[MAX_PATH];

@@ -458,7 +458,7 @@ static void ReleaseNativeTargetTxdRef(PedNativeSkinState& state) {
     const int txdSlot = state.txdSlot;
     state.targetTxdRefAdded = false;
     if (state.targetKind == NativeSkinTargetKind::Custom) {
-        OrcReleaseCustomSkinTxd(txdSlot);
+        OrcReleasePrivateTxdSlot(txdSlot);
         return;
     }
     if (!GetTxdDefByIndex(txdSlot))
