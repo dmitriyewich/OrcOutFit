@@ -2137,10 +2137,17 @@ static void RenderAttachmentScene(CPlayerPed* player,
 }
 
 int OrcSafeGetPedRef(CPed* ped) {
-    if (!ped || g_orcRuntimeShuttingDown || !CPools::ms_pPedPool)
+    auto* pool = CPools::ms_pPedPool;
+    if (!ped || g_orcRuntimeShuttingDown || !pool)
         return kOrcInvalidPedRef;
     __try {
-        const int ref = CPools::GetPedRef(ped);
+        if (!pool->m_pObjects || !pool->m_byteMap)
+            return kOrcInvalidPedRef;
+        const int index = OrcPedPoolIndex(reinterpret_cast<uintptr_t>(ped),
+            reinterpret_cast<uintptr_t>(pool->m_pObjects), pool->GetObjectSize(), pool->m_nSize);
+        if (index < 0)
+            return kOrcInvalidPedRef;
+        const int ref = OrcLivePedRefFromSlot(index, pool->m_byteMap[index].IntValue());
         return OrcGetLivePedAtRef(ref) == ped ? ref : kOrcInvalidPedRef;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return kOrcInvalidPedRef;

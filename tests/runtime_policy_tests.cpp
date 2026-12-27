@@ -247,6 +247,20 @@ static void TestMaterialTextureOverride() {
 
 int main() {
     static_assert(OrcPedRefMayBeLive(0) && OrcPedRefMayBeLive(0x100));
+    static_assert(OrcPedPoolIndex(0x1000, 0x1000, 0x7c4, 3) == 0);
+    static_assert(OrcPedPoolIndex(0x17c4, 0x1000, 0x7c4, 3) == 1);
+    static_assert(OrcPedPoolIndex(0x1f88, 0x1000, 0x7c4, 3) == 2);
+    static_assert(OrcPedPoolIndex(0x1001, 0x1000, 0x7c4, 3) == -1);
+    static_assert(OrcPedPoolIndex(0x0fff, 0x1000, 0x7c4, 3) == -1);
+    static_assert(OrcPedPoolIndex(0x274c, 0x1000, 0x7c4, 3) == -1);
+    static_assert(OrcPedPoolIndex(UINTPTR_MAX, 0x1000, 1, 3) == -1);
+    static_assert(OrcPedPoolIndex(0x1000, 0x1000, 0, 3) == -1);
+    static_assert(OrcPedPoolIndex(0x1000, 0x1000, 0x7c4, 0) == -1);
+    static_assert(OrcLivePedRefFromSlot(0, 0) == 0);
+    static_assert(OrcLivePedRefFromSlot(2, 3) == 0x203);
+    static_assert(OrcLivePedRefFromSlot(1, 0x81) == -1);
+    static_assert(OrcLivePedRefFromSlot(-1, 0) == -1);
+    static_assert(OrcLivePedRefFromSlot(INT_MAX, 0) == -1);
     static_assert(!OrcPedRefMayBeLive(kOrcInvalidPedRef) && !OrcPedRefMayBeLive(0x80) && !OrcPedRefMayBeLive(0x180));
     static_assert(OrcAudioCacheHasRoom(0,0,kOrcAudioBufferMaxBytes));
     static_assert(!OrcAudioCacheHasRoom(kOrcAudioBufferMaxBytes,1,1));

@@ -570,15 +570,14 @@ static void ReleaseTextureRemapStateAssignments(const PedTextureRemapState& stat
 
 static bool TextureRemapPedPointerAlive(uintptr_t pedPtr) {
     auto* pool = CPools::ms_pPedPool;
-    if (!pedPtr || !pool || !pool->m_pObjects || !pool->m_byteMap || pool->m_nSize <= 0)
+    if (!pedPtr || !pool)
         return true;
     __try {
-        const uintptr_t first = reinterpret_cast<uintptr_t>(pool->m_pObjects);
-        const unsigned int stride = pool->GetObjectSize();
-        if (pedPtr < first || !stride) return false;
-        const uintptr_t offset = pedPtr - first;
-        return offset % stride == 0 && offset / stride < static_cast<unsigned int>(pool->m_nSize) &&
-            pool->GetAt(static_cast<int>(offset / stride)) == reinterpret_cast<CPed*>(pedPtr);
+        if (!pool->m_pObjects || !pool->m_byteMap || pool->m_nSize <= 0)
+            return true;
+        const int index = OrcPedPoolIndex(pedPtr,
+            reinterpret_cast<uintptr_t>(pool->m_pObjects), pool->GetObjectSize(), pool->m_nSize);
+        return index >= 0 && pool->GetAt(index) == reinterpret_cast<CPed*>(pedPtr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return true;
     }
